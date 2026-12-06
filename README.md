@@ -236,11 +236,49 @@ To prevent accidental data leaks through crash tracebacks or debug prints, **`BL
 - *"Set up an AlphaEvolve / OpenEvolve evaluator and initial program for my optimization problem."*
 - *"Evolve this function to maximize its heuristic score."*
 
+## Describe the task in plain words: `task_spec.json`
+
+Write what you want in one sentence, in Korean or English, and `task_spec.py` turns it into a
+structured spec that the evaluator is built from:
+
+```bash
+python skills/alphaevolve/scripts/task_spec.py parse \
+  "data/gold.csv: raise accuracy and Spearman 65:35, no memorisation, pure python, held-out 20%" -o task_spec.json
+python skills/alphaevolve/scripts/task_spec.py validate task_spec.json
+python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_workspace --spec task_spec.json
+```
+
+- **No AI in the parser.** It matches keywords, so the same sentence always gives the same JSON.
+- **No `null`.** Every field has a value. What you did not say is filled with a default and listed in
+  `auto_filled_defaults`; `evidence` shows which of your words set each other value; `review_notes`
+  lists what still needs a decision. Read those three before you start.
+- **One score.** `combined_score` is a weighted sum of your metrics, each mapped into [0, 1] first
+  (correlations by `(x+1)/2`, error rates by `1-x`), so it is always "higher is better". A crashed
+  program scores `failure_score` (-1.0), below every real answer.
+- **A budget.** `budget` holds `max_generations` (default 50), `plateau_generations` (stop after that many
+  children in a row without improvement, default 10), `concurrency` (default 4) and `cascade` (default on).
+  `evolve_local.py` refuses to go past `max_generations`.
+- **Warnings.** `validate` also lists `warnings`, for example more than five metrics (3–5 is the usual
+  limit: with more, each weight is too small for the search to tell which one to improve).
+- `scaffold_evolve.py --spec` writes the guards into the new `evaluator.py` (seeds, time limit, code-size
+  cap, `BLIND_MODE`, failure score, forbidden imports, cascade) and the budget into `config.yaml`. The
+  metric code itself is still written for your data, by you or the agent.
+
+Recognised words include metrics (정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, precision,
+recall, AUC, RMSE, MAE, error rate), weights (`정확도 0.65`, `65:35`, `7대3`, `가중치 0.6, 0.4`),
+`홀드아웃 20%`, `타임아웃 30초`, `코드 6500자 이내`, `시드 42`, `cognate_group 기준으로 분리`,
+`순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보` (keeps `BLIND_MODE` on),
+`language별` (slice insights), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`,
+`15세대 동안 개선 없으면`/`patience 5`, `cascade 끄기`/`cascade off`. Speed words (`빠르게`, `runtime`) keep `runtime_ms` as a MAP-Elites feature
+instead of adding it to the score, because timings are noisy.
+
 ## Layout
 ```
 skills/alphaevolve/SKILL.md                     skill description and workflow
+skills/alphaevolve/scripts/task_spec.py         plain-language request -> task_spec.json, and validation
 skills/alphaevolve/scripts/scaffold_evolve.py   creates a workspace (never overwrites existing files)
 skills/alphaevolve/scripts/templates/           initial_program.py, evaluator.py, config.yaml, evolve_local.py
+tests/test_task_spec.py                         python -m unittest discover -s tests
 ```
 
 ## Local evolve code at a glance
@@ -249,34 +287,77 @@ In Mode A, three scripts share the work: `scaffold_evolve.py` creates the worksp
 `evaluator.py` scores one program, and `evolve_local.py` keeps the history of every attempt and
 decides which one is best. The agent writes new programs; these scripts only judge and record them.
 
+**`task_spec.py`**
+- `parse_prompt(prompt)`: turns a plain-language request into a zero-null spec, with
+  `auto_filled_defaults`, `evidence` and `review_notes`.
+- `validate_spec(spec)`: lists every problem in a spec (nulls, wrong types, weights not summing to 1,
+  a failure score that is not below 0, a held-out seed equal to the evolution seed, a budget out of range).
+- `spec_warnings(spec)`: what a valid spec allows but a person should look at (more than five metrics,
+  a metric weighing under 0.05, a plateau limit that can never fire).
+
 **`scaffold_evolve.py`**
-- `scaffold(target_dir, task_name)`: copies the four template files into a new workspace and creates
-  `candidates/`. Skips files that already exist, so your edits are never overwritten.
+- `scaffold(target_dir, task_name, spec)`: copies the four template files into a new workspace and creates
+  `candidates/`. Skips files that already exist, so your edits are never overwritten. With `--spec`, it
+  also copies `task_spec.json` and writes the spec's guards into the new `evaluator.py` and `config.yaml`.
 
 **`evaluator.py`**
 - `make_instances(seed, n)`: builds the test set, n seeded random problems plus fixed edge cases.
   The same seed means every candidate is tested on the same problems.
 - `reference_solve(items, capacity)`: the trusted slow solver (exact DP) that gives the true optimum.
 - `evaluate(program_path, held_out=False)`: rejects oversized programs (`MAX_CODE_CHARS`, to prevent
-  lookup-table memorisation), runs the candidate in a separate process with a time limit, rejects any
-  answer that breaks a rule, and returns metrics: `combined_score`, `valid`, `split`, `optimality_ratio`,
-  `optimal_fraction`, `runtime_ms`, `complexity`. Pass `held_out=True` (or `--held-out` on the CLI)
-  to test on `HELD_OUT_SEED`, which is never touched during evolution.
-- `_fail(error)`: the metrics for a rejected candidate (score 0, `valid` 0, with the reason).
+  lookup-table memorisation), runs the candidate in a separate process with a time limit, then runs the
+  three stages below and returns metrics: `combined_score`, `valid`, `split`, `optimality_ratio`,
+  `optimal_fraction`, `runtime_ms`, `complexity`, the per-slice `slice_*` scores and `insights`.
+  Pass `held_out=True` (or `--held-out` on the CLI) to test on `HELD_OUT_SEED`, which is never touched
+  during evolution. A rejected candidate gets `stage`: `static`, `run`, `validation`, `determinism` or
+  `verification`.
+- `evaluate_stage1(program_path)` / `evaluate_stage2(program_path)`: the cascade. Stage 1 scores a small
+  subset (`CASCADE_QUICK_N` seeded problems plus the edge cases) and reports `cascade_stage: "quick"`;
+  stage 2 is the full `evaluate`. OpenEvolve calls them when `cascade_evaluation` is true.
+- `validate(cases, out)`: stage 1. Is the output well-formed? One answer per case, each a list of int
+  indices, no NaN or inf. Answers are not cast, so `1.7` or `True` is reported instead of becoming `1`.
+- `verify(cases, answers)`: stage 2. Does every answer obey the rules (indices in range and unique,
+  capacity not exceeded)?
+- `score(cases, answers)`: stage 3. Quality of each answer as value / optimum.
+- `case_slices(items, capacity)` and `slice_report(...)`: label each case (here: size, how tight the
+  capacity is) and report the mean quality per label. `insights` is a list of `{"label", "text"}`
+  objects naming the weakest slices, for example
+  `{"label": "weakest slice", "text": "size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal"}`.
+  Other labels: `verification`, `optimality gap`, `privacy`, `cascade`, `balanced`, `<stage> failure`.
+  Replace the labels for your problem. In `BLIND_MODE` slices smaller than `SLICE_MIN_COUNT` are hidden.
+- `verify` in partial mode (`VERIFY_MODE = "partial"`, the default): a broken answer scores 0 on its
+  instance and the rest still count, reported as `verification_pass_fraction` and an insight line.
+  `"strict"` rejects the candidate on the first broken answer.
+- Reward-hacking guards (each a knob, all on by default):
+  - `_harness_violation(code)`: code outside the EVOLVE-BLOCK must match `initial_program.py`
+    (`CHECK_OUTSIDE_BLOCK`; line endings and blank lines are ignored).
+  - `_static_violation(code)`: reads the syntax tree and rejects `FORBIDDEN_IMPORTS`, dynamic imports
+    (`__import__`, `importlib`, `exec`, `eval`) and, with `BLOCK_INTROSPECTION`, modules and names that
+    can reach the evaluator or the file system (`sys._getframe`, `os`, `open`, `getattr`, `__dict__`...).
+  - `CHECK_DETERMINISM`: repeats inside one run must agree, and a second run in a fresh process with
+    another hash seed must give the same answers (`_run` does each run).
+- `_fail(error, stage)`: the metrics for a rejected candidate (`FAILURE_SCORE`, `valid` 0, the stage
+  that rejected it, and the reason).
 
 **`evolve_local.py`** (commands)
 - `init` (`cmd_init`): scores `initial_program.py` as `gen_000` and starts a new `archive.json`.
 - `sample` (`cmd_sample`): suggests parents to mutate next: the top scorers (exploit) plus up to two
   programs of different sizes (explore), so the search does not get stuck on one idea.
 - `evaluate` (`cmd_evaluate`): copies a new candidate into `candidates/`, scores it, records it with
-  its parent and rationale, and reports `delta_vs_parent` (positive means the change helped).
-- `status` (`cmd_status`): shows the best generation and a one-line history of all generations. Pass
-  `--held-out` at the end of a run to include `held_out_metrics` for `best_program.py`.
+  its parent and rationale, and reports `delta_vs_parent` (positive means the change helped). A valid
+  child more than 10x faster than the baseline gets `flags` (`_flags`, `FAST_FLAG_RATIO`): check it
+  for cached answers before trusting the score. With cascade on, a child is scored on the stage-1 subset
+  first and fully evaluated only if it reaches `CASCADE_RATIO` (0.9) x the best score
+  (`_score_candidate`); a child stopped at stage 1 never becomes the best. Every result has `progress`
+  against the spec's budget, with `stop_suggested` when the budget is used up or the score has plateaued.
+- `status` (`cmd_status`): shows the best generation and a one-line history of all generations
+  (`stage1_only` marks cascade stops). Pass `--held-out` at the end of a run to include
+  `held_out_metrics` for `best_program.py`.
 
 **`evolve_local.py`** (helpers)
 - `load_evaluator(workspace)`: imports the workspace's own `evaluator.py`.
 - `load_archive` / `save_archive`: read and write `archive.json`.
-- `_update_best(workspace, archive)`: finds the highest-scoring valid generation and copies it to
+- `_update_best(workspace, archive)`: finds the highest-scoring valid, fully evaluated generation and copies it to
   `best_program.py`. Ties go to the earlier, usually simpler, program.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
