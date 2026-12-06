@@ -255,15 +255,21 @@ python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_works
 - **One score.** `combined_score` is a weighted sum of your metrics, each mapped into [0, 1] first
   (correlations by `(x+1)/2`, error rates by `1-x`), so it is always "higher is better". A crashed
   program scores `failure_score` (-1.0), below every real answer.
+- **A budget.** `budget` holds `max_generations` (default 50), `plateau_generations` (stop after that many
+  children in a row without improvement, default 10), `concurrency` (default 4) and `cascade` (default on).
+  `evolve_local.py` refuses to go past `max_generations`.
+- **Warnings.** `validate` also lists `warnings`, for example more than five metrics (3–5 is the usual
+  limit: with more, each weight is too small for the search to tell which one to improve).
 - `scaffold_evolve.py --spec` writes the guards into the new `evaluator.py` (seeds, time limit, code-size
-  cap, `BLIND_MODE`, failure score, forbidden imports). The metric code itself is still written for your
-  data, by you or the agent.
+  cap, `BLIND_MODE`, failure score, forbidden imports, cascade) and the budget into `config.yaml`. The
+  metric code itself is still written for your data, by you or the agent.
 
 Recognised words include metrics (정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, precision,
 recall, AUC, RMSE, MAE, error rate), weights (`정확도 0.65`, `65:35`, `7대3`, `가중치 0.6, 0.4`),
 `홀드아웃 20%`, `타임아웃 30초`, `코드 6500자 이내`, `시드 42`, `cognate_group 기준으로 분리`,
 `순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보` (keeps `BLIND_MODE` on),
-`language별` (slice insights). Speed words (`빠르게`, `runtime`) keep `runtime_ms` as a MAP-Elites feature
+`language별` (slice insights), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`,
+`15세대 동안 개선 없으면`/`patience 5`, `cascade 끄기`/`cascade off`. Speed words (`빠르게`, `runtime`) keep `runtime_ms` as a MAP-Elites feature
 instead of adding it to the score, because timings are noisy.
 
 ## Layout
@@ -285,7 +291,9 @@ decides which one is best. The agent writes new programs; these scripts only jud
 - `parse_prompt(prompt)`: turns a plain-language request into a zero-null spec, with
   `auto_filled_defaults`, `evidence` and `review_notes`.
 - `validate_spec(spec)`: lists every problem in a spec (nulls, wrong types, weights not summing to 1,
-  a failure score that is not below 0, a held-out seed equal to the evolution seed).
+  a failure score that is not below 0, a held-out seed equal to the evolution seed, a budget out of range).
+- `spec_warnings(spec)`: what a valid spec allows but a person should look at (more than five metrics,
+  a metric weighing under 0.05, a plateau limit that can never fire).
 
 **`scaffold_evolve.py`**
 - `scaffold(target_dir, task_name, spec)`: copies the four template files into a new workspace and creates
@@ -301,15 +309,21 @@ decides which one is best. The agent writes new programs; these scripts only jud
   three stages below and returns metrics: `combined_score`, `valid`, `split`, `optimality_ratio`,
   `optimal_fraction`, `runtime_ms`, `complexity`, the per-slice `slice_*` scores and `insights`.
   Pass `held_out=True` (or `--held-out` on the CLI) to test on `HELD_OUT_SEED`, which is never touched
-  during evolution. A rejected candidate gets `stage`: `static`, `run`, `validation` or `verification`.
+  during evolution. A rejected candidate gets `stage`: `static`, `run`, `validation`, `determinism` or
+  `verification`.
+- `evaluate_stage1(program_path)` / `evaluate_stage2(program_path)`: the cascade. Stage 1 scores a small
+  subset (`CASCADE_QUICK_N` seeded problems plus the edge cases) and reports `cascade_stage: "quick"`;
+  stage 2 is the full `evaluate`. OpenEvolve calls them when `cascade_evaluation` is true.
 - `validate(cases, out)`: stage 1. Is the output well-formed? One answer per case, each a list of int
   indices, no NaN or inf. Answers are not cast, so `1.7` or `True` is reported instead of becoming `1`.
 - `verify(cases, answers)`: stage 2. Does every answer obey the rules (indices in range and unique,
-  capacity not exceeded)? One broken answer rejects the candidate.
+  capacity not exceeded)?
 - `score(cases, answers)`: stage 3. Quality of each answer as value / optimum.
 - `case_slices(items, capacity)` and `slice_report(...)`: label each case (here: size, how tight the
-  capacity is) and report the mean quality per label, with up to five `insights` lines that name the
-  weakest slices, for example `size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal (weakest)`.
+  capacity is) and report the mean quality per label. `insights` is a list of `{"label", "text"}`
+  objects naming the weakest slices, for example
+  `{"label": "weakest slice", "text": "size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal"}`.
+  Other labels: `verification`, `optimality gap`, `privacy`, `cascade`, `balanced`, `<stage> failure`.
   Replace the labels for your problem. In `BLIND_MODE` slices smaller than `SLICE_MIN_COUNT` are hidden.
 - `verify` in partial mode (`VERIFY_MODE = "partial"`, the default): a broken answer scores 0 on its
   instance and the rest still count, reported as `verification_pass_fraction` and an insight line.
@@ -332,14 +346,18 @@ decides which one is best. The agent writes new programs; these scripts only jud
 - `evaluate` (`cmd_evaluate`): copies a new candidate into `candidates/`, scores it, records it with
   its parent and rationale, and reports `delta_vs_parent` (positive means the change helped). A valid
   child more than 10x faster than the baseline gets `flags` (`_flags`, `FAST_FLAG_RATIO`): check it
-  for cached answers before trusting the score.
-- `status` (`cmd_status`): shows the best generation and a one-line history of all generations. Pass
-  `--held-out` at the end of a run to include `held_out_metrics` for `best_program.py`.
+  for cached answers before trusting the score. With cascade on, a child is scored on the stage-1 subset
+  first and fully evaluated only if it reaches `CASCADE_RATIO` (0.9) x the best score
+  (`_score_candidate`); a child stopped at stage 1 never becomes the best. Every result has `progress`
+  against the spec's budget, with `stop_suggested` when the budget is used up or the score has plateaued.
+- `status` (`cmd_status`): shows the best generation and a one-line history of all generations
+  (`stage1_only` marks cascade stops). Pass `--held-out` at the end of a run to include
+  `held_out_metrics` for `best_program.py`.
 
 **`evolve_local.py`** (helpers)
 - `load_evaluator(workspace)`: imports the workspace's own `evaluator.py`.
 - `load_archive` / `save_archive`: read and write `archive.json`.
-- `_update_best(workspace, archive)`: finds the highest-scoring valid generation and copies it to
+- `_update_best(workspace, archive)`: finds the highest-scoring valid, fully evaluated generation and copies it to
   `best_program.py`. Ties go to the earlier, usually simpler, program.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.

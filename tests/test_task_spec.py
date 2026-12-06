@@ -172,7 +172,8 @@ class ScaffoldTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             spec_path = Path(tmp) / "task_spec.json"
             subprocess.run([sys.executable, str(SCRIPTS / "task_spec.py"), "parse",
-                            "정확도 상관계수, numpy 금지, 타임아웃 45초, 코드 5000자 이내, 시드 7, 엄격하게 채점",
+                            "정확도 상관계수, numpy 금지, 타임아웃 45초, 코드 5000자 이내, 시드 7, 엄격하게 채점, "
+                            "30세대, 병렬 2, 6세대 동안 개선 없으면 중단, cascade 끄기",
                             "-o", str(spec_path)], check=True, capture_output=True)
             ws = Path(tmp) / "ws"
             subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", str(ws),
@@ -181,9 +182,13 @@ class ScaffoldTests(unittest.TestCase):
             for line in ("SEED = 7 ", "TIMEOUT_S = 45 ", "MAX_CODE_CHARS = 5000 ", "FAILURE_SCORE = -1.0 ",
                          "FORBIDDEN_IMPORTS = ['numpy'] ", "BLIND_MODE = True ", "EMIT_INSIGHTS = True ",
                          "VERIFY_MODE = 'strict' ", "CHECK_OUTSIDE_BLOCK = True ", "BLOCK_INTROSPECTION = True ",
-                         "CHECK_DETERMINISM = True "):
+                         "CHECK_DETERMINISM = True ", "CASCADE = False "):
                 self.assertIn(line, ev)
-            self.assertIn("  timeout: 55 ", (ws / "config.yaml").read_text(encoding="utf-8"))
+            config = (ws / "config.yaml").read_text(encoding="utf-8")
+            # 2 runs (determinism check) x 45 s + 10 s margin.
+            for line in ("\n  timeout: 100 ", "\nmax_iterations: 30 ", "\nearly_stopping_patience: 6 ",
+                         "\n  parallel_evaluations: 2 ", "\n  cascade_evaluation: false\n"):
+                self.assertIn(line, config)
             self.assertTrue((ws / "task_spec.json").exists())
             # The patched evaluator still scores the baseline.
             out = subprocess.run([sys.executable, str(ws / "evaluator.py"), str(ws / "initial_program.py")],
@@ -252,8 +257,8 @@ class EvaluatorStageTests(unittest.TestCase):
         self.assertEqual(result["valid"], 1.0)
         self.assertLess(result["verification_pass_fraction"], 1.0)
         self.assertGreater(result["verification_pass_fraction"], 0.0)
-        self.assertTrue(result["insights"][0].startswith("verification:"))
-        self.assertIn("capacity exceeded", result["insights"][0])
+        self.assertEqual(result["insights"][0]["label"], "verification")
+        self.assertIn("capacity exceeded", result["insights"][0]["text"])
         # A broken answer scores 0, so it never beats the honest baseline.
         baseline = self.ev.evaluate(str(SCRIPTS / "templates" / "initial_program.py"))
         self.assertLess(result["combined_score"], baseline["combined_score"])
@@ -277,14 +282,21 @@ class EvaluatorStageTests(unittest.TestCase):
         self.assertNotIn("stage", result)
         self.assertEqual(result["combined_score"], 0.986809)   # unchanged by the stage refactor
         self.assertEqual(result["verification_pass_fraction"], 1.0)
-        self.assertIn("(weakest)", result["insights"][0])
+        self.assertEqual(result["insights"][0]["label"], "weakest slice")
+        self.assertTrue(all(set(i) == {"label", "text"} for i in result["insights"]))
         self.assertTrue(any(k.startswith("slice_size_") for k in result))
+        self.assertEqual(result["cascade_stage"], "full")
+
+    def test_failures_carry_a_labelled_insight(self):
+        result = self.run_solve("    return set()\n")
+        self.assertEqual(result["insights"], [{"label": "validation failure", "text": result["error"]}])
 
     def test_blind_mode_hides_small_slices(self):
         self.ev.SLICE_MIN_COUNT = 1000
         result = self.ev.evaluate(str(SCRIPTS / "templates" / "initial_program.py"))
         self.assertFalse(any(k.startswith("slice_") for k in result))
-        self.assertTrue(any("hidden (BLIND_MODE)" in line for line in result["insights"]))
+        self.assertTrue(any(i["label"] == "privacy" and "hidden (BLIND_MODE)" in i["text"]
+                            for i in result["insights"]))
         self.ev.BLIND_MODE = False
         result = self.ev.evaluate(str(SCRIPTS / "templates" / "initial_program.py"))
         self.assertTrue(any(k.startswith("slice_") for k in result))
@@ -383,6 +395,96 @@ class FastFlagTests(unittest.TestCase):
         self.assertTrue(evolve_local._flags(archive, {"runtime_ms": 0.5, "valid": 1.0}))
         self.assertEqual(evolve_local._flags(archive, {"runtime_ms": 5.0, "valid": 1.0}), [])
         self.assertEqual(evolve_local._flags(archive, {"runtime_ms": 0.5, "valid": 0.0}), [])
+
+
+class BudgetParseTests(unittest.TestCase):
+    def test_defaults(self):
+        spec = task_spec.parse_prompt("정확도 높여줘")
+        self.assertEqual(spec["budget"], task_spec.BUDGET_DEFAULTS)
+        for key in ("max_generations", "concurrency", "plateau_generations", "cascade"):
+            self.assertIn(f"budget.{key}", spec["auto_filled_defaults"])
+
+    def test_korean_and_english(self):
+        spec = task_spec.parse_prompt("정확도+상관계수, 100세대, 병렬 8, 15세대 동안 개선 없으면 중단")
+        self.assertEqual(spec["budget"], {"plateau_generations": 15, "max_generations": 100,
+                                          "concurrency": 8, "cascade": True})
+        spec = task_spec.parse_prompt("accuracy and pearson 7:3, 30 generations, concurrency 2, patience 5, cascade off")
+        self.assertEqual(spec["budget"], {"plateau_generations": 5, "max_generations": 30,
+                                          "concurrency": 2, "cascade": False})
+        self.assertEqual([c["weight"] for c in spec["objective"]["components"]], [0.7, 0.3])
+
+    def test_budget_numbers_are_not_weights(self):
+        spec = task_spec.parse_prompt("정확도 상관계수 50세대 병렬 4")
+        self.assertEqual([c["weight"] for c in spec["objective"]["components"]], [0.5, 0.5])
+        self.assertEqual((spec["budget"]["max_generations"], spec["budget"]["concurrency"]), (50, 4))
+
+    def test_out_of_range_falls_back(self):
+        spec = task_spec.parse_prompt("정확도, 병렬 500")
+        self.assertEqual(spec["budget"]["concurrency"], task_spec.BUDGET_DEFAULTS["concurrency"])
+        self.assertTrue(any("budget.concurrency" in n for n in spec["review_notes"]))
+
+    def test_validate_checks_budget(self):
+        spec = task_spec.parse_prompt("정확도")
+        spec["budget"]["concurrency"] = 0
+        self.assertIn("budget.concurrency must be in [1, 64]", task_spec.validate_spec(spec))
+        del spec["budget"]["cascade"]
+        self.assertIn("missing field budget.cascade", task_spec.validate_spec(spec))
+
+    def test_warnings(self):
+        spec = task_spec.parse_prompt("정확도, f1, 정밀도, 재현율, auc, rmse 다 봐줘")
+        self.assertEqual(task_spec.validate_spec(spec), [])
+        self.assertTrue(any("6 metrics" in w for w in task_spec.spec_warnings(spec)))
+        self.assertTrue(any("6 metrics" in n for n in spec["review_notes"]))
+        spec = task_spec.parse_prompt("정확도, 5세대")
+        self.assertTrue(any("early stopping never fires" in w for w in task_spec.spec_warnings(spec)))
+        self.assertEqual(task_spec.spec_warnings(task_spec.parse_prompt("정확도 상관계수")), [])
+
+
+class CascadeTests(unittest.TestCase):
+    def test_stage1_scores_a_subset(self):
+        ev = load_evaluator(SCRIPTS / "templates" / "evaluator.py", "ev_cascade")
+        program = str(SCRIPTS / "templates" / "initial_program.py")
+        quick, full = ev.evaluate_stage1(program), ev.evaluate_stage2(program)
+        self.assertEqual((quick["cascade_stage"], full["cascade_stage"]), ("quick", "full"))
+        self.assertEqual(full["combined_score"], 0.986809)
+        self.assertTrue(any(i["label"] == "cascade" for i in quick["insights"]))
+        self.assertFalse(any(i["label"] == "cascade" for i in full["insights"]))
+
+    def test_mode_a_loop_gates_budgets_and_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "task_spec.json"
+            subprocess.run([sys.executable, str(SCRIPTS / "task_spec.py"), "parse",
+                            "최적해 대비 비율, 3세대, 2세대 동안 개선 없으면 중단", "-o", str(spec_path)],
+                           check=True, capture_output=True)
+            ws = Path(tmp) / "ws"
+            subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", str(ws),
+                            "--spec", str(spec_path)], check=True, capture_output=True)
+
+            def evolve(*args):
+                return subprocess.run([sys.executable, str(ws / "evolve_local.py"), *args, "--workspace", str(ws)],
+                                      capture_output=True, text=True, encoding="utf-8")
+
+            self.assertEqual(evolve("init").returncode, 0)
+            weak = ws / "weak.py"   # empty answers: valid, but far below the baseline
+            weak.write_text(candidate(solve_block("    return []\n")), encoding="utf-8")
+            out = json.loads(evolve("evaluate", "--candidate", str(weak), "--rationale", "weak").stdout)
+            self.assertEqual(out["evaluated"]["metrics"]["cascade_stage"], "quick")
+            self.assertIn("full evaluation skipped", out["evaluated"]["cascade"])
+            self.assertEqual(out["best_id"], "gen_000")
+            out = json.loads(evolve("evaluate", "--candidate", str(weak), "--rationale", "weak again").stdout)
+            # Stage-1 stops count toward the plateau: each is an attempt that did not improve.
+            self.assertEqual(out["progress"]["generations_since_improvement"], 2)
+            self.assertIn("plateau", out["progress"]["stop_suggested"])
+            out = json.loads(evolve("evaluate", "--candidate", str(SCRIPTS / "templates" / "initial_program.py"),
+                                    "--rationale", "baseline copy").stdout)
+            self.assertEqual(out["evaluated"]["metrics"]["cascade_stage"], "full")
+            self.assertIn("budget reached", out["progress"]["stop_suggested"])
+            refused = evolve("evaluate", "--candidate", str(weak), "--rationale", "over budget")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("budget reached", refused.stderr)
+            status = json.loads(evolve("status").stdout)
+            self.assertEqual(status["best_candidate"]["id"], "gen_000")   # a tie goes to the earlier program
+            self.assertTrue(status["history"][1]["stage1_only"])
 
 
 if __name__ == "__main__":

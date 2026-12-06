@@ -16,7 +16,8 @@
 #     mutations and evolve_local.py scores them. Try Mode A first when you are learning.
 #   - The settings marked "Claude" below were checked against OpenEvolve's source and the
 #     Claude docs, but not yet in a real run. If a call fails, compare them with your installed version.
-max_iterations: 50        # number of mutate-and-evaluate rounds
+max_iterations: 50        # number of mutate-and-evaluate rounds: the hard budget
+early_stopping_patience: null  # stop after this many iterations without improvement; null = never
 checkpoint_interval: 10   # save the population every N iterations, so a run can resume
 log_level: INFO
 
@@ -49,5 +50,11 @@ database:
     - "runtime_ms"
 
 evaluator:
-  timeout: 30                # seconds; keep it above TIMEOUT_S in evaluator.py so the inner limit fires first
-  cascade_evaluation: false  # true would run cheap checks first and skip full scoring for weak candidates
+  timeout: 60                # seconds; keep it above 2 x TIMEOUT_S in evaluator.py (the full evaluation runs
+                             # the candidate twice for CHECK_DETERMINISM), so the inner limits fire first
+  # Cascade: OpenEvolve calls evaluator.py's evaluate_stage1 (a small subset) and runs evaluate_stage2
+  # (the full evaluation) only if the stage-1 combined_score >= cascade_thresholds[0].
+  # Scores are in [0, 1]. Only the first threshold matters here, because there is no stage 3.
+  cascade_evaluation: true
+  cascade_thresholds: [0.5]
+  parallel_evaluations: 4    # candidates evaluated at the same time (each in its own process)

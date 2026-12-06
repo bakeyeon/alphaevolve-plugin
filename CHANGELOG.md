@@ -14,8 +14,25 @@
   bools, NaN and wrong container types are rejected by `validate` instead of passing silently.
   **Note:** a candidate that returned a `set` or a generator used to pass; it now fails validation. Return a list or tuple.
 - `evaluator.py`: slice insights. `case_slices` labels each case, `slice_report` adds `slice_*` scores and
-  up to five `insights` lines naming the weakest slices; `EMIT_INSIGHTS` and `SLICE_MIN_COUNT` knobs, with small
+  `insights` naming the weakest slices; `EMIT_INSIGHTS` and `SLICE_MIN_COUNT` knobs, with small
   slices hidden in `BLIND_MODE`. The knapsack baseline's `combined_score` is unchanged (0.986809).
+  `insights` is a list of `{"label", "text"}` objects (`weakest slice`, `verification`, `cascade`,
+  `<stage> failure`, ...); rejected candidates get one too.
+- `evaluator.py`: cascade evaluation (`CASCADE = True`). `evaluate_stage1` scores a small subset
+  (`CASCADE_QUICK_N`, one determinism run), `evaluate_stage2` is the full evaluation; metrics carry
+  `cascade_stage`. `evolve_local.py` fully evaluates a child only if its stage-1 score reaches
+  `CASCADE_RATIO` (0.9) x the best; stage-1-only children never become best and are marked `stage1_only`.
+  `config.yaml` turns on OpenEvolve's `cascade_evaluation` with `cascade_thresholds: [0.5]`.
+- `task_spec.py`: new `budget` section (`max_generations`, `plateau_generations`, `concurrency`, `cascade`),
+  parsed from words such as `100세대`, `병렬 8`, `15세대 동안 개선 없으면`, `cascade off`. `scaffold_evolve.py --spec`
+  writes it into `config.yaml` (`max_iterations`, `early_stopping_patience`, `parallel_evaluations`,
+  `cascade_evaluation`). `evolve_local.py` refuses to evaluate past `max_generations` and reports `progress`
+  with `stop_suggested`.
+- `task_spec.py`: warns above five metrics (review note, and `warnings` in `validate`), and on a metric
+  weighing under 0.05 or a plateau limit that can never fire (`spec_warnings`).
+- `config.yaml`: evaluator `timeout` raised from 30 to 60, because the determinism check runs a candidate
+  twice; `scaffold_evolve.py --spec` sets it to `max(60, 2 x timeout_seconds + 10)`. Adds
+  `early_stopping_patience: null` and `parallel_evaluations: 4`.
 - `evaluator.py`: partial credit. `VERIFY_MODE = "partial"` (default) scores a rule-breaking answer 0 on its
   instance instead of rejecting the candidate, and reports `verification_pass_fraction`; `"strict"` keeps the
   old behaviour. **Note:** candidates that broke a rule on some instances used to score `FAILURE_SCORE`;
@@ -29,7 +46,9 @@
 - `task_spec.py`: new guards `verification_mode`, `check_outside_block`, `block_introspection`,
   `check_determinism` (parsed from words such as `엄격하게 채점`, `getattr 허용`, `결정론 체크 꺼줘`), a note when
   randomness is mentioned, and `scaffold_evolve.py --spec` writes them into the evaluator.
-- `SKILL.md`: Step 0 (request → spec → review), plus evaluator rules for failure scores and import checks.
+- `SKILL.md`: Step 0 (request → spec → review), plus evaluator rules for failure scores, import checks,
+  cascade and the 3–5 metric limit; the Mode A loop reads `progress.stop_suggested`; Mode B takes the
+  iteration count from `config.yaml` instead of `--iterations 50`.
 - README (English and Korean): "Describe the task in plain words" section.
 - Adds `tests/test_task_spec.py` (`python -m unittest discover -s tests`).
 

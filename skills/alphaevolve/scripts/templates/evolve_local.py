@@ -13,6 +13,14 @@ One loop iteration in Mode A:
   3. `evaluate --candidate new.py --parent-id gen_XXX --rationale "..."` to score it.
   Repeat. The archive remembers every attempt; best_program.py always holds the winner.
 
+Cascade: when the evaluator has evaluate_stage1 and CASCADE = True, a child is first scored on a
+small subset. Only a valid child scoring at least CASCADE_RATIO x the best full score gets the
+full evaluation. A child stopped at stage 1 is marked stage1_only and never becomes best.
+
+Budget: if the workspace has task_spec.json, its budget section is read. evaluate refuses to run
+past budget.max_generations, and every result carries `progress`, with `stop_suggested` once the
+budget is used up or budget.plateau_generations children in a row brought no improvement.
+
 Workspace files:
   archive.json         every generation with its parent, rationale and metrics
   candidates/gen_*.py  a frozen copy of each evaluated program
@@ -58,6 +66,48 @@ def _valid(g: dict) -> bool:
     return bool(g["metrics"].get("valid", 1.0))
 
 
+def _fully_scored(g: dict) -> bool:
+    # A child stopped after cascade stage 1 has a score from a small subset only. It can still be an
+    # explore parent, but it never becomes best_program.py and is never an exploit parent.
+    return g["metrics"].get("cascade_stage") != "quick"
+
+
+def _budget(workspace: Path) -> dict:
+    """The budget section of the workspace's task_spec.json, or {} when there is none."""
+    path = workspace / "task_spec.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("budget", {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _since_improvement(archive: dict) -> int:
+    """Children evaluated after the current best one: the length of the plateau. Children stopped at
+    cascade stage 1 or rejected count too: each is an attempt that did not improve the best."""
+    gens = archive["generations"]
+    best_idx = next((i for i, g in enumerate(gens) if g["id"] == archive.get("best_id")), 0)
+    return len(gens) - best_idx - 1
+
+
+def _progress(workspace: Path, archive: dict) -> dict:
+    """Where the run stands against task_spec.json's budget, and whether to stop."""
+    budget = _budget(workspace)
+    children = len(archive["generations"]) - 1
+    plateau = _since_improvement(archive)
+    result = {"children_evaluated": children, "generations_since_improvement": plateau}
+    if budget:
+        result["budget"] = budget
+        limit, patience = budget.get("max_generations"), budget.get("plateau_generations")
+        if isinstance(limit, int) and children >= limit:
+            result["stop_suggested"] = f"budget reached: {children} of {limit} children evaluated"
+        elif isinstance(patience, int) and plateau >= patience:
+            result["stop_suggested"] = (f"plateau: no improvement in the last {plateau} children "
+                                        f"(plateau_generations = {patience}); verify with status --held-out")
+    return result
+
+
 # A valid child this many times faster than the baseline is flagged for a human look: a big jump in
 # speed is more often cached or precomputed answers than a better algorithm. A flag never changes a score.
 FAST_FLAG_RATIO = 0.1
@@ -90,8 +140,8 @@ def _entry(workspace: Path, gen_id: str, parent_id, path: Path, rationale: str, 
 
 
 def _update_best(workspace: Path, archive: dict) -> None:
-    """Points best_id at the top valid generation and copies it to best_program.py."""
-    valid = [g for g in archive["generations"] if _valid(g)]
+    """Points best_id at the top valid, fully scored generation and copies it to best_program.py."""
+    valid = [g for g in archive["generations"] if _valid(g) and _fully_scored(g)]
     if valid:
         # Ties on score go to the earlier (usually simpler) program.
         # max() keeps the first maximum it sees, and generations are stored in order.
@@ -119,8 +169,8 @@ def cmd_sample(workspace: Path, k: int, seed: int | None) -> None:
     if not gens:
         raise SystemExit("archive is empty or has no valid candidates; run init first")
 
-    # Exploit: the k best programs. Mutating these refines what already works.
-    top = sorted(gens, key=_score, reverse=True)[:k]
+    # Exploit: the k best fully scored programs. Mutating these refines what already works.
+    top = sorted([g for g in gens if _fully_scored(g)], key=_score, reverse=True)[:k]
     rest = [g for g in gens if g not in top]
 
     # Explore: up to 2 programs from different size buckets. Mutating only the top
@@ -147,6 +197,11 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
     archive = load_archive(workspace)
     if not archive["generations"]:
         raise SystemExit("run init first")
+    # task_spec.json's budget is a hard limit: stop before spending more than the user agreed to.
+    limit = _budget(workspace).get("max_generations")
+    if isinstance(limit, int) and len(archive["generations"]) - 1 >= limit:
+        raise SystemExit(f"budget reached: {limit} children already evaluated (task_spec.json budget.max_generations). "
+                         f"Run status --held-out and report, or raise the budget with the user's consent.")
     # Generation ids are sequential: gen_000, gen_001, ...
     gen_id = f"gen_{len(archive['generations']):03d}"
     stored = workspace / "candidates" / f"{gen_id}.py"
@@ -155,9 +210,11 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
     # cannot change what was scored.
     if candidate.resolve() != stored.resolve():
         shutil.copyfile(candidate, stored)
-    metrics = load_evaluator(workspace).evaluate(str(stored))
+    metrics, cascade = _score_candidate(load_evaluator(workspace), archive, stored)
     entry = _entry(workspace, gen_id, parent_id, stored, rationale, metrics)
-    flags = _flags(archive, metrics)
+    if cascade:
+        entry["cascade"] = cascade
+    flags = _flags(archive, metrics) if _fully_scored(entry) else []
     if flags:
         entry["flags"] = flags
     archive["generations"].append(entry)
@@ -166,8 +223,30 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
     save_archive(workspace, archive)
     # Positive delta: the mutation helped. Negative: it hurt. None: unknown parent id.
     delta = None if parent is None else round(_score(entry) - _score(parent), 6)
-    print(json.dumps({"evaluated": entry, "delta_vs_parent": delta, "best_id": archive.get("best_id")},
-                     indent=2, ensure_ascii=False))
+    result = {"evaluated": entry, "delta_vs_parent": delta, "best_id": archive.get("best_id"),
+              "progress": _progress(workspace, archive)}
+    if not _fully_scored(entry):
+        result["delta_note"] = "delta compares a stage-1 subset score with the parent's full score"
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def _score_candidate(evaluator, archive: dict, path: Path) -> tuple[dict, str | None]:
+    """Cascade: score a cheap subset first (evaluate_stage1) and run the full evaluation only if the
+    child is valid and its stage-1 score is at least CASCADE_RATIO x the best full score. Evaluators
+    without evaluate_stage1, or with CASCADE = False, are always fully evaluated."""
+    best = next((g for g in archive["generations"] if g["id"] == archive.get("best_id")), None)
+    if not (getattr(evaluator, "CASCADE", False) and hasattr(evaluator, "evaluate_stage1") and best):
+        return evaluator.evaluate(str(path)), None
+    quick = evaluator.evaluate_stage1(str(path))
+    if not quick.get("valid", 1.0):
+        return quick, "rejected in cascade stage 1"
+    ratio = getattr(evaluator, "CASCADE_RATIO", 0.9)
+    gate = round(ratio * _score(best), 6)
+    q = quick.get("combined_score", float("-inf"))
+    if q < gate:
+        return quick, (f"stopped after cascade stage 1: subset score {q} < {ratio} x best {_score(best)} = {gate}; "
+                       f"full evaluation skipped")
+    return evaluator.evaluate(str(path)), f"passed cascade stage 1 ({q} >= {gate}); fully evaluated"
 
 
 def cmd_status(workspace: Path, held_out: bool = False) -> None:
@@ -180,9 +259,11 @@ def cmd_status(workspace: Path, held_out: bool = False) -> None:
         return
     best = next((g for g in archive["generations"] if g["id"] == archive.get("best_id")), None)
     table = [{"id": g["id"], "parent": g["parent_id"], "score": _score(g), "rationale": g["rationale"],
+              **({"stage1_only": True} if not _fully_scored(g) else {}),
               **({"flags": g["flags"]} if g.get("flags") else {})}
              for g in archive["generations"]]
-    result: dict = {"total_generations": len(table), "best_candidate": best, "history": table}
+    result: dict = {"total_generations": len(table), "best_candidate": best, "history": table,
+                    "progress": _progress(workspace, archive)}
     if held_out and best is not None:
         evaluator = load_evaluator(workspace)
         try:

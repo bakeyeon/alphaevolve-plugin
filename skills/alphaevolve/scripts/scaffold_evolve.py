@@ -7,8 +7,9 @@ Existing files are never overwritten.
 With --spec task_spec.json (made by task_spec.py), the spec is copied into the workspace
 and its guard values are written into the new evaluator.py knobs (SEED, HELD_OUT_SEED,
 TIMEOUT_S, MAX_CODE_CHARS, BLIND_MODE, FAILURE_SCORE, FORBIDDEN_IMPORTS, EMIT_INSIGHTS,
-VERIFY_MODE, CHECK_OUTSIDE_BLOCK, BLOCK_INTROSPECTION, CHECK_DETERMINISM) and
-config.yaml's evaluator timeout. Metrics, data loading and slice labels still have to be written
+VERIFY_MODE, CHECK_OUTSIDE_BLOCK, BLOCK_INTROSPECTION, CHECK_DETERMINISM, CASCADE) and into
+config.yaml (evaluator timeout, max_iterations, early_stopping_patience, parallel_evaluations,
+cascade_evaluation). evolve_local.py reads the spec's budget from the workspace copy. Metrics, data loading and slice labels still have to be written
 by hand (or by the agent) from the spec: the template is a knapsack example.
 """
 
@@ -44,16 +45,31 @@ def _evaluator_from_spec(spec: dict) -> str:
                         ("EMIT_INSIGHTS", spec["vve_pipeline"]["emit_slice_insights"]),
                         ("VERIFY_MODE", g["verification_mode"]), ("CHECK_OUTSIDE_BLOCK", g["check_outside_block"]),
                         ("BLOCK_INTROSPECTION", g["block_introspection"]),
-                        ("CHECK_DETERMINISM", g["check_determinism"])):
+                        ("CHECK_DETERMINISM", g["check_determinism"]), ("CASCADE", spec["budget"]["cascade"])):
         source = _set_knob(source, name, value)
     return source
 
 
+def _set_yaml(source: str, pattern: str, value: str) -> str:
+    """Replaces the value matched by group 2 of `pattern` (group 1 is kept), keeping comments."""
+    if not re.search(pattern, source, flags=re.M):
+        raise SystemExit(f"config template has no line matching {pattern}")
+    return re.sub(pattern, lambda m: m.group(1) + value, source, count=1, flags=re.M)
+
+
 def _config_from_spec(spec: dict) -> str:
     source = (TEMPLATES / "config.yaml").read_text(encoding="utf-8")
-    # OpenEvolve's own timeout must stay above TIMEOUT_S, so the evaluator's inner limit fires first.
-    outer = max(30, math.ceil(spec["guards"]["timeout_seconds"]) + 10)
-    return re.sub(r"^(evaluator:\n  timeout: )\d+", lambda m: m.group(1) + str(outer), source, count=1, flags=re.M)
+    g, budget = spec["guards"], spec["budget"]
+    # OpenEvolve's own timeout must stay above the evaluator's inner limits, so those fire first.
+    # The full evaluation runs the candidate twice when check_determinism is on.
+    runs = 2 if g["check_determinism"] else 1
+    outer = max(60, math.ceil(runs * g["timeout_seconds"]) + 10)
+    source = _set_yaml(source, r"^(evaluator:\n  timeout: )(\d+)", str(outer))
+    source = _set_yaml(source, r"^(max_iterations: )(\d+)", str(budget["max_generations"]))
+    source = _set_yaml(source, r"^(early_stopping_patience: )(\S+)", str(budget["plateau_generations"]))
+    source = _set_yaml(source, r"^(  parallel_evaluations: )(\d+)", str(budget["concurrency"]))
+    source = _set_yaml(source, r"^(  cascade_evaluation: )(\S+)", "true" if budget["cascade"] else "false")
+    return source
 
 
 def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_path: Path | None = None) -> None:
@@ -93,6 +109,9 @@ def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_pa
                                         "check_outside_block", "block_introspection", "check_determinism")}
         result["applied_from_spec"]["failure_score"] = spec["objective"]["failure_score"]
         result["applied_from_spec"]["emit_slice_insights"] = spec["vve_pipeline"]["emit_slice_insights"]
+        result["applied_from_spec"]["budget"] = spec["budget"]
+        if str(target_dir / "config.yaml") in skipped:
+            result["warning_config"] = "config.yaml already existed, so the spec's budget was not applied to it"
         vve = spec["vve_pipeline"]
         if not (vve["validate_output_type"] and vve["reject_nan_inf"]):
             result["note"] = ("the template's validate() stage always checks output types and NaN/inf; "

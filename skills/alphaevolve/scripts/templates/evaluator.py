@@ -25,6 +25,10 @@ Design rules (keep these when you adapt the evaluator to a new problem):
    answer, within one run and in a second fresh run (CHECK_DETERMINISM). Never let candidates read
    this file or the data it scores against.
 
+8. Spend the full evaluation on promising candidates only (cascade). evaluate_stage1 scores a small
+   subset; evolve_local.py and OpenEvolve run the full evaluation (evaluate_stage2 = evaluate) only
+   if stage 1 clears a threshold. Stage-1 scores are never compared with full scores for "best".
+
 Flow of one evaluation:
     static checks (code size, EVOLVE-BLOCK, imports, introspection) -> make_instances()
     -> run candidate in child process (_RUNNER) -> validate() -> second run (determinism)
@@ -78,6 +82,11 @@ BLOCK_INTROSPECTION = True  # reject modules and names that can reach the evalua
                             # Turn off only if your task really needs them. Static check, not a sandbox.
 CHECK_DETERMINISM = True    # run the candidate a second time in a fresh process (other hash seed) and
                             # reject it if any answer differs; repeats inside one run are compared too
+# Cascade: score a cheap subset first and run the full evaluation only for promising candidates.
+CASCADE = True        # evolve_local.py uses evaluate_stage1 first; False always runs the full evaluation
+CASCADE_QUICK_N = 8   # random instances in stage 1 (plus the edge cases), out of N_INSTANCES
+CASCADE_RATIO = 0.9   # evolve_local.py: full evaluation only if the stage-1 score >= this x the best score.
+                      # OpenEvolve (Mode B) uses its own absolute cascade_thresholds in config.yaml instead.
 
 # What BLOCK_INTROSPECTION rejects. Edit the lists, not the check, when you adapt the evaluator.
 BANNED_MODULES = ["os", "sys", "inspect", "shutil", "subprocess", "ctypes", "gc", "importlib",
@@ -213,7 +222,10 @@ def _fail(error: str, stage: str) -> dict[str, Any]:
     """Metrics for a rejected candidate. valid=0 keeps it out of best_program.py, and
     FAILURE_SCORE keeps it at the bottom for tools that only read combined_score (OpenEvolve).
     `stage` says which check rejected it: static, run, validation, determinism or verification."""
-    return {"combined_score": FAILURE_SCORE, "valid": 0.0, "stage": stage, "error": error}
+    metrics = {"combined_score": FAILURE_SCORE, "valid": 0.0, "stage": stage, "error": error}
+    if EMIT_INSIGHTS:
+        metrics["insights"] = [_insight(f"{stage} failure", error)]
+    return metrics
 
 
 def _outside_block(code: str) -> str | None:
@@ -350,9 +362,15 @@ def score(cases: list, answers: list[list[int]], broken: list[bool] | None = Non
     return ratios, optimal
 
 
-def slice_report(cases: list, ratios: list[float], optimal: list[bool]) -> tuple[dict[str, float], list[str]]:
-    """Per-slice mean quality as numeric metrics (slice_<dimension>_<label>), plus up to five
-    short insight lines: the weakest slices first. Aggregates only, never single items."""
+def _insight(label: str, text: str) -> dict[str, str]:
+    """One insight: a short label to group by, and one line of text. The same {label, text} shape
+    as the Google Cloud AlphaEvolve service uses, so insights can be passed on unchanged."""
+    return {"label": label, "text": text}
+
+
+def slice_report(cases: list, ratios: list[float], optimal: list[bool]) -> tuple[dict[str, float], list[dict]]:
+    """Per-slice mean quality as numeric metrics (slice_<dimension>_<label>), plus short
+    {"label", "text"} insights: the weakest slices first. Aggregates only, never single items."""
     groups: dict[str, list[int]] = {}
     for idx, (items, capacity) in enumerate(cases):
         for dim, label in case_slices(items, capacity).items():
@@ -373,17 +391,18 @@ def slice_report(cases: list, ratios: list[float], optimal: list[bool]) -> tuple
     insights = []
     below = [r for r in rows if r[0] < overall - 1e-9]
     for n, (mean, key, count, n_opt) in enumerate(below[:3]):
-        tag = " (weakest)" if n == 0 else ""
-        insights.append(f"{key}: quality {mean:.4f} vs {overall:.4f} overall, "
-                        f"{n_opt}/{count} optimal{tag}")
+        insights.append(_insight("weakest slice" if n == 0 else "weak slice",
+                                 f"{key}: quality {mean:.4f} vs {overall:.4f} overall, {n_opt}/{count} optimal"))
     if rows and not below:
-        insights.append(f"no slice is below the overall quality {overall:.4f}")
+        insights.append(_insight("balanced", f"no slice is below the overall quality {overall:.4f}"))
     missed = sum(not o for o in optimal)
     if missed:
         gaps = [1.0 - r for r, o in zip(ratios, optimal) if not o]
-        insights.append(f"{missed}/{len(ratios)} instances below optimum, mean gap {sum(gaps) / len(gaps):.4f}")
+        insights.append(_insight("optimality gap", f"{missed}/{len(ratios)} instances below optimum, "
+                                                   f"mean gap {sum(gaps) / len(gaps):.4f}"))
     if hidden:
-        insights.append(f"{hidden} slice(s) with fewer than {SLICE_MIN_COUNT} instances hidden (BLIND_MODE)")
+        insights.append(_insight("privacy", f"{hidden} slice(s) with fewer than {SLICE_MIN_COUNT} instances "
+                                            f"hidden (BLIND_MODE)"))
     return metrics, insights
 
 
@@ -394,6 +413,25 @@ def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
         program_path: Path to the candidate .py file.
         held_out: If True, evaluates on HELD_OUT_SEED (unseen during evolution) to check generalisation.
     """
+    return _evaluate(program_path, held_out=held_out, quick=False)
+
+
+def evaluate_stage1(program_path: str) -> dict[str, Any]:
+    """Cascade stage 1: static checks plus the first CASCADE_QUICK_N instances and the edge cases,
+    without the second determinism run. It costs a fraction of a full evaluation and filters out
+    broken or weak candidates. OpenEvolve calls it by this name when cascade_evaluation is on and
+    runs evaluate_stage2 only if combined_score >= cascade_thresholds[0]; evolve_local.py runs the
+    full evaluation only if this score is at least CASCADE_RATIO x the best score so far."""
+    return _evaluate(program_path, held_out=False, quick=True)
+
+
+def evaluate_stage2(program_path: str) -> dict[str, Any]:
+    """Cascade stage 2: the full evaluation. Its metrics replace stage 1's."""
+    return evaluate(program_path)
+
+
+def _evaluate(program_path: str, held_out: bool, quick: bool) -> dict[str, Any]:
+    """One evaluation: the full one, or the cheap cascade stage 1 (quick=True)."""
     # Static checks: cheap, and they need no run.
     code = Path(program_path).read_text(encoding="utf-8")
     if len(code) > MAX_CODE_CHARS:
@@ -403,7 +441,9 @@ def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
     if violation:
         return _fail(violation, "static")
 
-    cases = make_instances(seed=HELD_OUT_SEED if held_out else SEED)
+    # The quick set is the first CASCADE_QUICK_N random instances of the same seed, plus the edge
+    # cases: a subset of the full set, so the two stages never disagree about what a case is.
+    cases = make_instances(seed=HELD_OUT_SEED if held_out else SEED, n=CASCADE_QUICK_N if quick else N_INSTANCES)
 
     # Run the candidate in its own process with a hard time limit.
     out = _run(program_path, cases, REPEATS, hash_seed="1")
@@ -417,7 +457,7 @@ def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
 
     # Determinism: a fresh process with another hash seed must give the same answers. This catches
     # unseeded randomness, set-order dependence and state kept between runs (files, caches).
-    if CHECK_DETERMINISM:
+    if CHECK_DETERMINISM and not quick:   # stage 1 stays cheap; repeats inside the run still must agree
         again = _run(program_path, cases, 1, hash_seed="2")
         if "error" in again:
             return _fail("second run failed: " + again["error"], "determinism")
@@ -439,6 +479,7 @@ def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
         "combined_score": quality,
         "valid": 1.0,
         "split": "held_out" if held_out else "evolve",
+        "cascade_stage": "quick" if quick else "full",
         "optimality_ratio": quality,
         "optimal_fraction": round(sum(optimal) / len(cases), 4),
         "verification_pass_fraction": round(1 - sum(broken) / len(cases), 4),
@@ -453,7 +494,11 @@ def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
                 if p:
                     kinds[p[0]] = kinds.get(p[0], 0) + 1
             detail = ", ".join(f"{k}: {n}" for k, n in sorted(kinds.items()))
-            insights.insert(0, f"verification: {sum(broken)}/{len(cases)} answers broke a rule and scored 0 ({detail})")
+            insights.insert(0, _insight("verification", f"{sum(broken)}/{len(cases)} answers broke a rule "
+                                                        f"and scored 0 ({detail})"))
+        if quick:
+            insights.append(_insight("cascade", f"quick stage only: {len(cases)} of {N_INSTANCES + len(cases) - CASCADE_QUICK_N} "
+                                                f"instances; not comparable with full scores"))
         metrics.update(slice_metrics)
         metrics["insights"] = insights
     return metrics

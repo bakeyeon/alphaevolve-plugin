@@ -40,6 +40,15 @@ DEFAULTS: dict[str, Any] = {
     "held_out_seed": 67890,
     "failure_score": -1.0,
 }
+# Run budget. Match config.yaml (max_iterations 50, parallel_evaluations 4, cascade on);
+# the template leaves early stopping off, a scaffolded workspace stops after 10 flat generations.
+BUDGET_DEFAULTS: dict[str, Any] = {
+    "max_generations": 50,
+    "concurrency": 4,
+    "plateau_generations": 10,
+    "cascade": True,
+}
+MAX_RECOMMENDED_METRICS = 5   # more components blur what the search is optimising
 DEFAULT_FEATURES = ["complexity", "runtime_ms"]   # same as feature_dimensions in config.yaml
 
 # How a raw metric value is mapped into [0, 1] before weighting.
@@ -235,6 +244,50 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
         evidence.pop("guards.held_out_ratio", None)
         auto.append("guards.held_out_ratio")
 
+    # 3b. Run budget. Read before the metrics, so "50세대" or "병렬 4" is never taken as a weight.
+    # Patience goes first: "10세대 동안 개선 없으면" must not be read as the generation budget.
+    budget: dict[str, Any] = {}
+
+    def budget_number(key: str, pattern: str, low: int, high: int) -> None:
+        mm = t.find(pattern)
+        if mm:
+            value = int(next(v for v in mm.groups() if v))
+            if low <= value <= high:
+                budget[key] = value
+                evidence[f"budget.{key}"] = t.said(mm)
+                return
+            notes.append(f"budget.{key} {value} is outside [{low}, {high}]; reset to {BUDGET_DEFAULTS[key]}.")
+        budget[key] = BUDGET_DEFAULTS[key]
+        auto.append(f"budget.{key}")
+
+    budget_number("plateau_generations",
+                  r"(\d+)\s*(?:세대|번|회|generations?|iterations?|rounds?)\s*(?:동안|연속(?:으로)?)?\s*"
+                  r"(?:개선|향상|진전|나아지지)\s*(?:이|가)?\s*(?:없으면|없을\s*때|안\s*되면|않으면)"
+                  r"|(?:patience|plateau|조기\s*종료|early[\s_-]*stop(?:ping)?(?:[\s_-]*patience)?)\s*[:=]?\s*(\d+)"
+                  r"|no\s+improvement\s+(?:for|in|after)\s+(\d+)",
+                  1, 10000)
+    budget_number("max_generations",
+                  r"(\d+)\s*(?:세대|generations?|iterations?|rounds?|라운드|번\s*반복|회\s*반복)"
+                  r"|(?:max[\s_-]*(?:generations|iterations)|세대\s*수|반복\s*횟수|generations?|iterations?)"
+                  r"\s*(?:는|은)?\s*[:=]?\s*(\d+)",
+                  1, 10000)
+    budget_number("concurrency",
+                  r"(?:병렬|동시\s*(?:실행|평가)?|concurrency|parallel(?:[\s_-]*evaluations?)?|workers?)\s*"
+                  r"(?:은|는|로|으로)?\s*[:=]?\s*(\d+)"
+                  r"|(\d+)\s*개?\s*(?:씩\s*)?(?:병렬|동시(?:에)?)|(\d+)\s*(?:parallel|concurrent)",
+                  1, 64)
+    if budget["plateau_generations"] >= budget["max_generations"]:
+        notes.append(f"budget.plateau_generations ({budget['plateau_generations']}) is not below "
+                     f"max_generations ({budget['max_generations']}), so early stopping never fires.")
+    cascade_off = t.find(r"(?:cascade|캐스케이드|단계(?:별)?\s*평가|사전\s*평가)\s*(?:평가)?\s*(?:는|은)?\s*"
+                         r"(?:끄|꺼|off|없이|안\s*해|false)|no\s+cascade")
+    budget["cascade"] = not cascade_off
+    if cascade_off:
+        evidence["budget.cascade"] = t.said(cascade_off)
+        notes.append("Cascade is off: every candidate gets the full evaluation, which costs more per generation.")
+    else:
+        auto.append("budget.cascade")
+
     fail_m = t.find(r"(?:failure[\s_-]*score|실패\s*점수)\s*[:=]?\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)")
 
     # 4. Metrics, in the order the prompt names them, with any weight written right after.
@@ -296,6 +349,10 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
     weights[-1] = round(1.0 - sum(weights[:-1]), 4)    # exact sum of 1 after rounding
     for c, w in zip(components, weights):
         c["weight"] = w
+
+    if len(components) > MAX_RECOMMENDED_METRICS:
+        notes.append(f"{len(components)} metrics found; 3 to 5 is the usual limit. With more, each weight is "
+                     "small and the search cannot tell which one to improve. Drop or merge some.")
 
     strategy = "COMPOSITE_MULTI_OBJECTIVE" if len(components) > 1 else "SINGLE_OBJECTIVE"
     if len(components) == 1 and re.search(r"복합|composite|가중\s*합|weighted\s*sum", prompt, re.I):
@@ -461,6 +518,7 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
             "check_determinism": guards["check_determinism"],
         },
         "vve_pipeline": vve,
+        "budget": budget,
         "constraints": constraints,
         "auto_filled_defaults": sorted(set(auto)),
         "evidence": evidence,
@@ -472,8 +530,9 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
 
 _TOP = {"spec_version": str, "task_name": str, "source_prompt": str, "dataset_path": str,
         "dataset_format": str, "evaluation_strategy": str, "objective": dict, "features": list,
-        "guards": dict, "vve_pipeline": dict, "constraints": list, "auto_filled_defaults": list,
-        "evidence": dict, "review_notes": list}
+        "guards": dict, "vve_pipeline": dict, "budget": dict, "constraints": list,
+        "auto_filled_defaults": list, "evidence": dict, "review_notes": list}
+_BUDGET = {"max_generations": int, "concurrency": int, "plateau_generations": int, "cascade": bool}
 _GUARDS = {"max_code_chars": int, "timeout_seconds": (int, float), "held_out_ratio": (int, float),
            "held_out_seed": int, "group_split_key": str, "forbidden_imports": list,
            "blind_mode": bool, "deterministic_seed": int, "verification_mode": str,
@@ -564,8 +623,16 @@ def validate_spec(spec: Any) -> list[str]:
 
     _typed(spec["guards"], _GUARDS, "guards.", errors)
     _typed(spec["vve_pipeline"], _VVE, "vve_pipeline.", errors)
+    _typed(spec["budget"], _BUDGET, "budget.", errors)
     if errors:
         return errors
+    b = spec["budget"]
+    if not 1 <= b["max_generations"] <= 10000:
+        errors.append("budget.max_generations must be in [1, 10000]")
+    if not 1 <= b["concurrency"] <= 64:
+        errors.append("budget.concurrency must be in [1, 64]")
+    if not 1 <= b["plateau_generations"] <= 10000:
+        errors.append("budget.plateau_generations must be in [1, 10000]")
     g = spec["guards"]
     if g["max_code_chars"] < 200:
         errors.append("guards.max_code_chars below 200 leaves no room for a real program")
@@ -587,6 +654,22 @@ def validate_spec(spec: Any) -> list[str]:
         if not all(isinstance(x, str) for x in spec[key]):
             errors.append(f"{key} must be a list of strings")
     return errors
+
+
+def spec_warnings(spec: dict) -> list[str]:
+    """Things a valid spec allows but a person should look at. Call only on a valid spec."""
+    warnings = []
+    comps = spec["objective"]["components"]
+    if len(comps) > MAX_RECOMMENDED_METRICS:
+        warnings.append(f"{len(comps)} metrics in combined_score; 3 to 5 is the usual limit, because with more "
+                        "each weight is too small for the search to tell which one to improve")
+    for c in comps:
+        if len(comps) > 1 and c["weight"] < 0.05:
+            warnings.append(f"metric {c['name']} weighs {c['weight']}; it barely moves combined_score")
+    b = spec["budget"]
+    if b["plateau_generations"] >= b["max_generations"]:
+        warnings.append("budget.plateau_generations is not below max_generations, so early stopping never fires")
+    return warnings
 
 
 # ---------------------------------------------------------------- command line
@@ -638,7 +721,8 @@ def main() -> None:
             print(json.dumps({"valid": False, "errors": [f"cannot read spec: {exc}"]}, indent=2))
             sys.exit(1)
         errors = validate_spec(spec)
-        print(json.dumps({"valid": not errors, "errors": errors}, indent=2, ensure_ascii=False))
+        warnings = [] if errors else spec_warnings(spec)
+        print(json.dumps({"valid": not errors, "errors": errors, "warnings": warnings}, indent=2, ensure_ascii=False))
         sys.exit(1 if errors else 0)
 
 
