@@ -724,6 +724,27 @@ class WatchTests(unittest.TestCase):
         _, events, _ = self.watch.scan(self.out, {**state, "last_report": 0.0}, 0.1, 3, 5.0, 10.0)
         self.assertEqual(events, ["progress"])   # nothing new for 10 s with a 5 s report interval
 
+    def test_a_run_that_ended_on_a_plateau(self):
+        # Seen in a real run: OpenEvolve's early stop ends the run in the same scan as the plateau.
+        import contextlib
+        import io
+        (self.out / "watch_state.json").write_text(json.dumps({"run_id": "r1", "best": None, "last_report": 0.0}),
+                                                   encoding="utf-8")
+        self.trace(*[(i, {"combined_score": 0.5, "valid": 1.0}) for i in range(1, 5)])
+        queue = self.out / "manual_tasks_queue"
+        queue.mkdir()
+        (queue / "left.json").write_text("{}", encoding="utf-8")   # asked just before the stop: nobody waits on it
+        (self.out / "run_exit.json").write_text(json.dumps({"run_id": "r1", "reason": "early stopping"}),
+                                                encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.watch.cmd_watch(self.ws, argparse_ns(plateau=3, max_wait=None, leap=0.1, report_every=1e9, poll=0))
+        report = json.loads(printed.getvalue())
+        self.assertEqual(report["events"], ["done", "plateau"])
+        self.assertNotIn("questions", report)
+        self.assertNotIn("watch again", report["next"])   # the run is over: nothing to stop or watch
+        self.assertNotIn("`stop`", report["next"])
+        self.assertIn("--resume --helper agent", report["next"])
+
     def test_helpers_in_the_run_config(self):
         try:
             import yaml  # noqa: F401

@@ -66,6 +66,14 @@ NEXT = {
     "done": ("Report the result: openevolve_output/best/best_program.py. Check it with "
              "`python evaluator.py openevolve_output/best/best_program.py --held-out` before trusting it."),
 }
+# When the run has already ended, there is nothing to stop and no reason to watch again.
+NEXT_AFTER_DONE = {
+    "leap": ("A big jump is more often a cheat than a better algorithm. Read the code in leaps/ and run "
+             "`python evaluator.py <that file> --held-out`; tell the user what changed and whether it holds."),
+    "plateau": ("The run ended without improving. Ask the user: stop here, or continue with help "
+                "(`start --resume --helper agent`: no API cost, you write some mutations; or "
+                "`--helper claude`: billed). Do not decide for them."),
+}
 
 
 # ------------------------------------------------------------------ small helpers
@@ -383,8 +391,12 @@ def cmd_watch(ws: Path, a: argparse.Namespace) -> None:
             # The most urgent event first: a finished run, then a question the run is waiting on.
             order = ["done", "question", "leap", "plateau", "progress"]
             events.sort(key=order.index)
+            if "done" in events:   # a finished run waits on no one
+                events = [e for e in events if e != "question"]
+                details.pop("questions", None)
+            texts = {**NEXT, **NEXT_AFTER_DONE} if "done" in events else NEXT
             _print({"event": events[0], "events": events, "run": _summary(new_state, plateau), **details,
-                    "next": " ".join(NEXT[e] for e in events)})
+                    "next": " ".join(texts[e] for e in events)})
             return
         time.sleep(a.poll)
 

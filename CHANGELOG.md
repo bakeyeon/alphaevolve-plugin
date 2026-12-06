@@ -23,6 +23,12 @@ Mode B runs in the background, reports to the agent, and lets the user bring in 
   started it; watch reported leap, plateau, progress and done (early stopping); stop ended every process;
   a resumed run with `--helper agent` queued three questions, they were answered, and their children were
   evaluated.
+- Also run for real, with a Claude Code session as the agent helper (`--helper-share 0.99`, no local
+  model): the session answered 6 prompts from the prompt alone. Its exact DP for small tables lifted the
+  knapsack example from 0.987 to 1.0, which held on the held-out split. watch reported each question,
+  the leap and the early stop. That run showed the plateau advice was wrong for a run that had
+  already ended (it said to stop and watch again); a finished run now gets its own wording and drops
+  questions nobody waits on.
 
 ## 1.6.0 (2026-12-06)
 
