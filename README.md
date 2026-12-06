@@ -25,12 +25,19 @@ Works with Claude Code and Antigravity.
    - Four commands: `init`, `sample`, `evaluate`, `status`.
 2. **OpenEvolve CLI integration (Mode B)**
    - Scaffolds `initial_program.py`, `evaluator.py`, and `config.yaml` that work directly with `pip install openevolve`.
-3. **A trustworthy evaluator template**
+   - **Free by default**: the LLM is a local model served by Ollama (`qwen2.5-coder:7b`), so a run needs
+     no API key and costs nothing. Claude can be mixed in as an option ("use Claude", "claude 30%" in
+     the request, or `llm.claude` in `task_spec.json`); only those calls are billed.
+3. **AlphaEvolve-style prompt diversification (Modes A and B)**
+   - Each child gets a directive drawn at random (try a different algorithm, simplify, tune constants only,
+     combine ideas, fix edge cases), so one parent is pushed in several directions instead of getting the
+     same kind of edit every time. Mode B also varies "reason step by step" against "answer short".
+4. **A trustworthy evaluator template**
    - Checks correctness against a reference solver (exact DP).
    - Tests on 40 seeded random instances plus edge cases, with a separate `--held-out` split for final verification.
    - Runs each candidate in its own process with a time limit and code-length cap (`MAX_CODE_CHARS`).
    - Keeps `combined_score` quality-only, so the same program always gets the same score. Runtime is recorded separately as a median.
-4. **Private-data leak guard (`BLIND_MODE = True` by default)**
+5. **Private-data leak guard (`BLIND_MODE = True` by default)**
    - Strips exception messages, candidate `print`/`stderr` output, and raw data values from error reports, so error messages do not carry private corpus text or participant data into the cloud agent context.
    It closes one leak path; it does not make a project GDPR compliant on its own.
 
@@ -221,7 +228,7 @@ To prevent accidental data leaks through crash tracebacks or debug prints, **`BL
 1. **Pre-mask sensitive identifiers before loading the data.** Even when evaluating locally, always pseudonymise or mask personal identifiers (names, participant IDs, phone numbers, exact addresses, rare clinical/biographical details) into tokens such as `SPK_001`, `[NAME]`, or `[LOC]` before running any experiment.
 2. **Give the agent a 3-row fake schema, not the real file.** Keep the real corpus outside the project folder, and put a 3-line synthetic file (`dummy_sample.tsv`) in the workspace so the agent knows the column format. A `permissions.deny` rule in `.claude/settings.json` is only a backup: blocking Read does not stop the agent from opening the file through Bash (`cat`, `python`).
 3. **Keep `BLIND_MODE = True` in `evaluator.py`.** Have `evaluator.py` read the real local dataset path directly inside `_RUNNER` and return only aggregate numbers (`combined_score`, error counts by category).
-4. **Need a fully offline setup?** Use Mode B (`openevolve`) with a local LLM (Ollama, LM Studio, or vLLM). In `config.yaml`, change `api_base` (for Ollama, `http://localhost:11434/v1`), the model names, and `api_key` together, since the template is set up for Claude. Mode A always uses your cloud agent, so it is not offline.
+4. **Need a fully offline setup?** Use Mode B (`openevolve`): its default LLM is already a local model (Ollama at `http://localhost:11434/v1`; LM Studio or vLLM work too, change `api_base` and the model name). Keep `llm.claude` off. Mode A always uses your cloud agent, so it is not offline.
 
 ## Recommended path: three levels, then evolve
 
@@ -342,7 +349,8 @@ decides which one is best. The agent writes new programs; these scripts only jud
 **`evolve_local.py`** (commands)
 - `init` (`cmd_init`): scores `initial_program.py` as `gen_000` and starts a new `archive.json`.
 - `sample` (`cmd_sample`): suggests parents to mutate next: the top scorers (exploit) plus up to two
-  programs of different sizes (explore), so the search does not get stuck on one idea.
+  programs of different sizes (explore), so the search does not get stuck on one idea. Each comes with
+  a `directive` drawn from `DIRECTIVES` (the same list as `config.yaml`) for its child to follow.
 - `evaluate` (`cmd_evaluate`): copies a new candidate into `candidates/`, scores it, records it with
   its parent and rationale, and reports `delta_vs_parent` (positive means the change helped). A valid
   child more than 10x faster than the baseline gets `flags` (`_flags`, `FAST_FLAG_RATIO`): check it
@@ -351,8 +359,8 @@ decides which one is best. The agent writes new programs; these scripts only jud
   (`_score_candidate`); a child stopped at stage 1 never becomes the best. Every result has `progress`
   against the spec's budget, with `stop_suggested` when the budget is used up or the score has plateaued.
 - `status` (`cmd_status`): shows the best generation and a one-line history of all generations
-  (`stage1_only` marks cascade stops). Pass `--held-out` at the end of a run to include
-  `held_out_metrics` for `best_program.py`.
+  (`stage1_only` marks cascade stops), plus `directive_stats`: how often each directive was tried and
+  beat its parent. Pass `--held-out` at the end of a run to include `held_out_metrics` for `best_program.py`.
 
 **`evolve_local.py`** (helpers)
 - `load_evaluator(workspace)`: imports the workspace's own `evaluator.py`.

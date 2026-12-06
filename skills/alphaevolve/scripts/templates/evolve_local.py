@@ -8,10 +8,15 @@ Commands:
   status    best candidate and recent history
 
 One loop iteration in Mode A:
-  1. `sample` to pick a parent program.
-  2. The agent writes a mutated copy of that parent.
-  3. `evaluate --candidate new.py --parent-id gen_XXX --rationale "..."` to score it.
+  1. `sample` to pick a parent program. It also draws a `directive` for this child.
+  2. The agent writes a mutated copy of that parent, following the directive.
+  3. `evaluate --candidate new.py --parent-id gen_XXX --directive "..." --rationale "..."` to score it.
   Repeat. The archive remembers every attempt; best_program.py always holds the winner.
+
+Prompt diversification: as in AlphaEvolve, each child gets a randomly drawn directive (a new
+algorithm, a simplification, parameter tuning, ...), so the same parent is pushed in different
+directions instead of getting the same kind of edit every time. `status` counts how often each
+directive was tried and how often it beat its parent. DIRECTIVES matches config.yaml (Mode B).
 
 Cascade: when the evaluator has evaluate_stage1 and CASCADE = True, a child is first scored on a
 small subset. Only a valid child scoring at least CASCADE_RATIO x the best full score gets the
@@ -108,6 +113,33 @@ def _progress(workspace: Path, archive: dict) -> dict:
     return result
 
 
+# What each child should try. Same list as prompt.template_variations.directive in config.yaml.
+DIRECTIVES = [
+    "Make one focused change aimed at the weakest case named in the evaluator feedback.",
+    "Try a different algorithmic idea instead of tuning the current one.",
+    "Simplify: make the code shorter or clearer without lowering the score.",
+    "Tune constants, thresholds and orderings only; keep the structure.",
+    "Combine the strongest idea from the evolution history with the current program.",
+    "Fix the edge cases the evaluator feedback mentions, such as empty or extreme inputs.",
+]
+
+
+def _directive_stats(archive: dict) -> dict:
+    """For each directive: children that followed it, and how many beat their parent's score."""
+    gens = archive["generations"]
+    by_id = {g["id"]: g for g in gens}
+    stats: dict[str, dict] = {}
+    for g in gens:
+        if not g.get("directive"):
+            continue
+        s = stats.setdefault(g["directive"], {"tried": 0, "beat_parent": 0})
+        s["tried"] += 1
+        parent = by_id.get(g["parent_id"])
+        if parent and _valid(g) and _fully_scored(g) and _score(g) > _score(parent):
+            s["beat_parent"] += 1
+    return stats
+
+
 # A valid child this many times faster than the baseline is flagged for a human look: a big jump in
 # speed is more often cached or precomputed answers than a better algorithm. A flag never changes a score.
 FAST_FLAG_RATIO = 0.1
@@ -186,13 +218,15 @@ def cmd_sample(workspace: Path, k: int, seed: int | None) -> None:
         for bucket in rng.sample(sorted(by_bucket), min(2, len(by_bucket))):
             explore.append(rng.choice(by_bucket[bucket]))
 
+    # Each suggested parent comes with a directive drawn at random: what its child should try.
     fmt = lambda g, role: {"role": role, "id": g["id"], "score": _score(g), "path": g["path"],
-                           "rationale": g["rationale"], "metrics": g["metrics"]}
+                           "rationale": g["rationale"], "metrics": g["metrics"],
+                           "directive": rng.choice(DIRECTIVES)}
     print(json.dumps([fmt(g, "exploit") for g in top] + [fmt(g, "explore") for g in explore],
                      indent=2, ensure_ascii=False))
 
 
-def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: str) -> None:
+def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: str, directive: str = "") -> None:
     """Scores one candidate, stores it as the next generation and reports the change vs its parent."""
     archive = load_archive(workspace)
     if not archive["generations"]:
@@ -212,6 +246,8 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
         shutil.copyfile(candidate, stored)
     metrics, cascade = _score_candidate(load_evaluator(workspace), archive, stored)
     entry = _entry(workspace, gen_id, parent_id, stored, rationale, metrics)
+    if directive:
+        entry["directive"] = directive
     if cascade:
         entry["cascade"] = cascade
     flags = _flags(archive, metrics) if _fully_scored(entry) else []
@@ -264,6 +300,9 @@ def cmd_status(workspace: Path, held_out: bool = False) -> None:
              for g in archive["generations"]]
     result: dict = {"total_generations": len(table), "best_candidate": best, "history": table,
                     "progress": _progress(workspace, archive)}
+    stats = _directive_stats(archive)
+    if stats:
+        result["directive_stats"] = stats
     if held_out and best is not None:
         evaluator = load_evaluator(workspace)
         try:
@@ -283,6 +322,7 @@ def main() -> None:
     p.add_argument("--candidate", help="candidate .py file (evaluate)")
     p.add_argument("--parent-id", default="gen_000", help="parent generation id (evaluate)")
     p.add_argument("--rationale", default="", help="what the mutation changed and why (evaluate)")
+    p.add_argument("--directive", default="", help="the directive sample gave for this child (evaluate)")
     p.add_argument("-k", type=int, default=3, help="number of top parents (sample)")
     p.add_argument("--seed", type=int, default=None, help="seed for explore picks (sample)")
     p.add_argument("--held-out", action="store_true", help="also score best_program.py on held-out data (status)")
@@ -296,7 +336,7 @@ def main() -> None:
     elif a.action == "evaluate":
         if not a.candidate:
             raise SystemExit("--candidate is required for evaluate")
-        cmd_evaluate(ws, Path(a.candidate), a.parent_id, a.rationale)
+        cmd_evaluate(ws, Path(a.candidate), a.parent_id, a.rationale, a.directive)
     else:
         cmd_status(ws, held_out=a.held_out)
 

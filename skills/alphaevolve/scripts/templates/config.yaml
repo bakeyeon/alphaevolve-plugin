@@ -1,21 +1,28 @@
 # OpenEvolve configuration (Mode B). Mode A (agent-driven) does not read this file.
 # Check option names against the OpenEvolve version you install; they change between releases.
 #
+# Free by default: the LLM below is a local model, so a run needs no API key and costs nothing.
+# Claude can be mixed in as an option (see "llm"); only then do calls cost money.
+#
 # Before you run:
-#   Set your Claude API key in the environment (never in this file):
-#     PowerShell:  $env:ANTHROPIC_API_KEY = "your key"
-#     bash/zsh:    export ANTHROPIC_API_KEY="your key"
+#   1. Install Ollama (https://ollama.com) and download the model named in "llm":
+#        ollama pull qwen2.5-coder:7b
+#   2. Start it with a context long enough for OpenEvolve's prompts. Ollama's default is short
+#      and it cuts long prompts off without an error, which makes the model answer blind:
+#        PowerShell:  $env:OLLAMA_CONTEXT_LENGTH = "16384"; ollama serve
+#        bash/zsh:    OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+#      (If the Ollama app already runs in the background, quit it first, or set the variable
+#      in your system environment and restart the app.)
+#   3. On Windows, run OpenEvolve with PYTHONUTF8=1 set, because its log lines contain emoji.
 #
 # Things to know:
-#   - Cost: every iteration makes one or more paid API calls, so 50 iterations cost about 50 times
-#     one call. Start with a short trial (for example --iterations 5) and check your usage.
-#     For lower cost, set both model names below to "claude-sonnet-5-5".
-#   - Anthropic describes its OpenAI compatibility layer as meant for testing and comparing models,
-#     not as a long-term production setup. It is fine for personal experiments like this one.
-#   - Inside Claude Code, Mode A is simpler and needs no API key at all: the agent writes the
-#     mutations and evolve_local.py scores them. Try Mode A first when you are learning.
-#   - The settings marked "Claude" below were checked against OpenEvolve's source and the
-#     Claude docs, but not yet in a real run. If a call fails, compare them with your installed version.
+#   - A 7B model on a laptop takes from a few seconds to a minute per call. Start with a short
+#     trial (for example --iterations 5). A bigger model (qwen2.5-coder:14b or :32b) makes better
+#     mutations if your machine can hold it; change the name in "llm" to match "ollama list".
+#   - Small models break the SEARCH/REPLACE format more often. Those children are simply dropped;
+#     the run goes on.
+#   - Inside Claude Code, Mode A needs no local model and no API key: the agent writes the
+#     mutations and evolve_local.py scores them.
 #   - Keep this file ASCII only. OpenEvolve opens it without an encoding, so on Windows with a
 #     Korean (or other non-English) locale one non-ASCII character makes loading fail.
 max_iterations: 50        # number of mutate-and-evaluate rounds: the hard budget
@@ -28,6 +35,25 @@ enforce_evolve_blocks: true
 max_code_length: 8000     # same as MAX_CODE_CHARS in evaluator.py; longer children are dropped unevaluated
 
 prompt:
+  # Prompt diversification, as in AlphaEvolve: every LLM call draws one "directive" and one
+  # "reasoning" line at random from the lists below, so the same parent is pushed in different
+  # directions (a new algorithm, a simplification, parameter tuning, think first or answer short).
+  # prompts/diff_user.txt holds the {directive} and {reasoning} slots they fill.
+  # Keep use_template_stochasticity true: with it off, the slots stay unfilled and every call fails.
+  # Keep the lines ASCII and without curly braces. evolve_local.py (Mode A) has the same directives.
+  template_dir: "prompts"
+  use_template_stochasticity: true
+  template_variations:
+    directive:
+      - "Make one focused change aimed at the weakest case named in the evaluator feedback."
+      - "Try a different algorithmic idea instead of tuning the current one."
+      - "Simplify: make the code shorter or clearer without lowering the score."
+      - "Tune constants, thresholds and orderings only; keep the structure."
+      - "Combine the strongest idea from the evolution history with the current program."
+      - "Fix the edge cases the evaluator feedback mentions, such as empty or extreme inputs."
+    reasoning:
+      - "Before the diff, reason step by step about why the current program loses points."
+      - "Keep the explanation to one short sentence and put the effort into the code."
   # Tells the LLM the rules the evaluator enforces, so fewer children are rejected.
   # Describe your own task here when you adapt the template (in ASCII, see above).
   system_message: |
@@ -41,22 +67,37 @@ prompt:
     kinds of instances are weakest and aim the next change at them.
 
 llm:
-  # OpenEvolve talks to any OpenAI-compatible endpoint, so no OpenAI account is needed.
-  # This uses the Claude API's OpenAI compatibility layer.
-  api_base: "https://api.anthropic.com/v1/"
-  # Read from the ANTHROPIC_API_KEY environment variable when the config loads, so the key never sits in this file.
-  # It must be set, or loading fails. OpenEvolve does not fall back to OPENAI_API_KEY when a config file is used.
-  api_key: "${ANTHROPIC_API_KEY}"
-  primary_model: "claude-opus-5-5"     # used for most mutations
-  secondary_model: "claude-sonnet-5-5" # used less often; a different model adds variety
-  # Claude 4.7 and later reject temperature below 1 and reject top_p entirely here,
-  # so keep temperature at 1.0 and top_p unset. Mutation variety comes from sampling and islands.
-  temperature: 1.0   # Claude: values below 1 return a 400 error
-  top_p: null        # Claude: must stay unset
-  # Claude 5 models think before answering, and thinking counts toward max_tokens.
-  # A low limit can cut a program off halfway, so leave plenty of room.
-  max_tokens: 16000
-  timeout: 300   # seconds per LLM call; thinking makes calls slower than OpenEvolve's default
+  # OpenEvolve talks to any OpenAI-compatible endpoint. Each model below has its own address,
+  # key and weight; each call picks one model at random by weight.
+  retries: 2
+  models:
+    # Local model (free). Ollama's address is below; LM Studio uses http://localhost:1234/v1.
+    # LOCAL-START
+    - name: "qwen2.5-coder:7b"
+      api_base: "http://localhost:11434/v1"
+      api_key: "local"        # local servers ignore it, but the client needs some text here
+      weight: 1.0
+      temperature: 0.8
+      max_tokens: 4096
+      timeout: 600            # seconds per call; a local model on a CPU is slow
+    # LOCAL-END
+    # Optional, paid: Claude for an occasional stronger mutation, like AlphaEvolve's mix of a
+    # fast model with a strong one. To turn it on, remove the "# " in front of the 8 lines between
+    # CLAUDE-START and CLAUDE-END, set the local weight above to 0.8, and set your key in the
+    # environment (never in this file):
+    #     PowerShell:  $env:ANTHROPIC_API_KEY = "your key"
+    #     bash/zsh:    export ANTHROPIC_API_KEY="your key"
+    # Then about 1 call in 5 goes to Claude and is billed. task_spec.json can do this for you
+    # (llm.claude = true), and scaffold_evolve.py writes these lines already switched on.
+    # CLAUDE-START
+    # - name: "claude-sonnet-5-5"
+    #   api_base: "https://api.anthropic.com/v1/"
+    #   api_key: "${ANTHROPIC_API_KEY}"   # read from the environment; loading fails if it is unset
+    #   weight: 0.2
+    #   temperature: 1.0     # Claude 4.7 and later reject a temperature below 1; leave top_p unset
+    #   max_tokens: 16000    # Claude 5 thinks before answering, and thinking counts toward this
+    #   timeout: 300
+    # CLAUDE-END
 
 database:
   population_size: 40   # how many programs are kept alive at once

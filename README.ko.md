@@ -25,12 +25,15 @@ Claude Code와 Antigravity에서 쓸 수 있습니다.
    - 명령은 `init`, `sample`, `evaluate`, `status` 네 가지입니다.
 2. **OpenEvolve CLI 연동 (Mode B)**
    - `pip install openevolve`와 바로 호환되는 `initial_program.py`, `evaluator.py`, `config.yaml`을 만듭니다.
-3. **믿을 수 있는 평가기 템플릿**
+   - **기본은 무료**입니다. LLM이 Ollama로 돌리는 로컬 모델(`qwen2.5-coder:7b`)이라 API 키도, 비용도 필요 없습니다. Claude는 옵션으로 섞을 수 있고(요청에 "클로드도 섞어서", "claude 30%"라고 쓰거나 `task_spec.json`의 `llm.claude`), 그 호출만 과금됩니다.
+3. **AlphaEvolve식 프롬프트 다양화 (Mode A, B 공통)**
+   - 자식마다 지시문을 무작위로 뽑아 줍니다(다른 알고리즘 시도, 단순화, 상수만 조정, 아이디어 합치기, 경계 사례 고치기). 같은 부모가 매번 비슷한 수정만 받지 않고 여러 방향으로 밀립니다. Mode B는 "단계별로 생각하기"와 "짧게 답하기"도 번갈아 씁니다.
+4. **믿을 수 있는 평가기 템플릿**
    - 정답 기준(정확한 DP)과 비교해 정확성을 판정합니다.
    - 시드를 고정한 무작위 인스턴스 40개와 경계 사례로 테스트하며, 최종 검증용 `--held-out` 분리 세트를 지원합니다.
    - 후보마다 별도 프로세스에서 시간 제한과 코드 길이 상한(`MAX_CODE_CHARS`)을 두고 실행합니다.
    - 점수(`combined_score`)는 항상 같은 값이 나오게 품질만 반영합니다. 실행 시간은 중앙값으로 따로 기록합니다.
-4. **비공개 데이터 유출 방지 (`BLIND_MODE = True` 기본 적용)**
+5. **비공개 데이터 유출 방지 (`BLIND_MODE = True` 기본 적용)**
    - 에러 메시지 원문, 후보의 `print`/`stderr` 출력, 실제 데이터 값을 자동으로 마스킹하여 코퍼스 문장이나 참여자 정보가 에러 보고를 통해 클라우드 에이전트 컨텍스트로 새어 나가지 않게 막습니다.
    유출 경로 하나를 막는 장치이며, 이것만으로 GDPR을 준수하게 되지는 않습니다.
 
@@ -202,7 +205,7 @@ AlphaEvolve 구조는 **코드를 짜는 AI**와 **데이터를 채점하는 로
 1. **데이터를 넣기 전에 민감정보(PII)부터 미리 마스킹·가명화하기**: 로컬에서 평가하더라도, 실험 전처리 단계에서 참여자 실명, 고유 ID, 연락처, 세부 주소나 특정인을 알아볼 수 있는 발화 내 고유명사는 반드시 `SPK_001`, `[NAME]`, `[LOC]` 등으로 **미리 마스킹(가명화)**한 뒤 투입하세요.
 2. **에이전트에게는 3줄짜리 가짜 더미 파일(`dummy_sample.tsv`)만 보여주기**: 실제 코퍼스는 작업 폴더 바깥에 두고, 컬럼 구조만 똑같은 가짜 예시 3줄만 프로젝트에 넣어줍니다. `.claude/settings.json`의 `permissions.deny`는 보조 수단일 뿐입니다. Read를 막아도 에이전트가 Bash(`cat`, `python`)로 파일을 열 수 있기 때문입니다.
 3. **`evaluator.py`의 `BLIND_MODE = True` 유지하기**: 실제 채점은 로컬의 `evaluator.py`가 비공개 경로의 파일을 읽어서 수행하고, 에이전트에게는 점수 숫자만 돌려줍니다.
-4. **완전 오프라인이 필요하다면**: Mode B(`openevolve`)를 로컬 LLM(Ollama, LM Studio, vLLM)과 함께 쓰세요. 템플릿은 Claude 기준이라 `config.yaml`에서 `api_base`(Ollama는 `http://localhost:11434/v1`), 모델 이름, `api_key`를 함께 바꿔야 합니다. Mode A는 클라우드 에이전트를 쓰므로 오프라인이 아닙니다.
+4. **완전 오프라인이 필요하다면**: Mode B(`openevolve`)를 쓰세요. 기본 LLM이 이미 로컬 모델입니다(Ollama, `http://localhost:11434/v1`). LM Studio나 vLLM을 쓰려면 `api_base`와 모델 이름만 바꾸면 됩니다. `llm.claude`는 꺼 두세요. Mode A는 클라우드 에이전트를 쓰므로 오프라인이 아닙니다.
 
 ## 추천 흐름: 3단계 다음에 진화
 
@@ -288,9 +291,9 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 
 **`evolve_local.py`** (명령)
 - `init` (`cmd_init`): `initial_program.py`를 `gen_000`으로 채점하고 새 `archive.json`을 시작합니다.
-- `sample` (`cmd_sample`): 다음에 변형할 부모를 추천합니다. 최고 점수 후보들(exploit)과 크기가 다른 프로그램 최대 두 개(explore)를 함께 줘서 한 아이디어에 갇히지 않게 합니다.
+- `sample` (`cmd_sample`): 다음에 변형할 부모를 추천합니다. 최고 점수 후보들(exploit)과 크기가 다른 프로그램 최대 두 개(explore)를 함께 줘서 한 아이디어에 갇히지 않게 합니다. 부모마다 자식이 따를 `directive`(`DIRECTIVES`에서 뽑음, `config.yaml`과 같은 목록)가 붙습니다.
 - `evaluate` (`cmd_evaluate`): 새 후보를 `candidates/`에 복사해 채점하고, 부모와 변경 이유와 함께 기록하고, `delta_vs_parent`를 알려 줍니다(양수면 변경이 도움이 됨). 기준 프로그램보다 10배 넘게 빠른 유효한 자식에는 `flags`가 붙습니다(`_flags`, `FAST_FLAG_RATIO`). 점수를 믿기 전에 답을 캐시해 둔 건 아닌지 확인하세요. cascade가 켜져 있으면 자식을 먼저 1단계 부분집합으로 채점하고, 최고 점수의 `CASCADE_RATIO`(0.9)배 이상일 때만 전체 평가합니다(`_score_candidate`). 1단계에서 멈춘 자식은 최고 프로그램이 되지 않습니다. 결과마다 예산 대비 진행 상황 `progress`가 붙고, 예산을 다 썼거나 개선이 멈추면 `stop_suggested`가 붙습니다.
-- `status` (`cmd_status`): 최고 세대와 모든 세대의 한 줄 기록을 보여 줍니다(cascade 1단계에서 멈춘 세대는 `stage1_only`). 진화가 끝난 뒤 `--held-out` 옵션을 붙이면 `best_program.py`의 미공개 데이터 검증 지표(`held_out_metrics`)를 함께 출력합니다.
+- `status` (`cmd_status`): 최고 세대와 모든 세대의 한 줄 기록을 보여 줍니다(cascade 1단계에서 멈춘 세대는 `stage1_only`). 지시문별로 몇 번 시도했고 몇 번 부모를 이겼는지(`directive_stats`)도 보여 줍니다. 진화가 끝난 뒤 `--held-out` 옵션을 붙이면 `best_program.py`의 미공개 데이터 검증 지표(`held_out_metrics`)를 함께 출력합니다.
 
 **`evolve_local.py`** (보조 함수)
 - `load_evaluator(workspace)`: 작업 폴더에 있는 `evaluator.py`를 불러옵니다.

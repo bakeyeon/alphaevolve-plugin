@@ -530,6 +530,133 @@ class CascadeTests(unittest.TestCase):
             self.assertTrue(status["history"][1]["stage1_only"])
 
 
+def scaffold_config(prompt: str) -> str:
+    """config.yaml as scaffold_evolve.py writes it for a spec parsed from prompt."""
+    with tempfile.TemporaryDirectory() as tmp:
+        spec_path = Path(tmp) / "task_spec.json"
+        spec_path.write_text(json.dumps(task_spec.parse_prompt(prompt)), encoding="utf-8")
+        ws = Path(tmp) / "ws"
+        subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", str(ws),
+                        "--spec", str(spec_path)], check=True, capture_output=True)
+        return (ws / "config.yaml").read_text(encoding="utf-8")
+
+
+def active_models(config: str) -> list[tuple[str, str]]:
+    """(name, weight) of every model entry that is not commented out."""
+    import re
+    return re.findall(r'^    - name: "([^"]+)"\n(?:      .*\n)*?      weight: (\S+)', config, flags=re.M)
+
+
+class LLMBackendTests(unittest.TestCase):
+    def test_default_is_free_and_local(self):
+        spec = task_spec.parse_prompt("정확도 높여줘")
+        self.assertEqual(spec["llm"], task_spec.LLM_DEFAULTS)
+        self.assertFalse(spec["llm"]["claude"])
+        self.assertIn("llm.claude", spec["auto_filled_defaults"])
+        self.assertEqual(task_spec.spec_warnings(spec), [])
+
+    def test_claude_only_when_asked(self):
+        on = task_spec.parse_prompt("정확도, 클로드도 섞어서 돌려줘")
+        self.assertEqual((on["llm"]["claude"], on["llm"]["claude_weight"]), (True, 0.2))
+        self.assertTrue(any("paid Claude API" in n for n in on["review_notes"]))
+        self.assertTrue(any("llm.claude is on" in w for w in task_spec.spec_warnings(on)))
+        share = task_spec.parse_prompt("accuracy, claude 30%, held-out 20%")
+        self.assertEqual((share["llm"]["claude"], share["llm"]["claude_weight"]), (True, 0.3))
+        self.assertEqual(share["guards"]["held_out_ratio"], 0.2)   # the Claude share is not the held-out ratio
+        for prompt in ("클로드 API 과금 없이 정확도 높여줘", "without claude, maximize accuracy",
+                       "클로드, 정확도 높여줘"):   # talking to Claude Code is not asking for the API
+            self.assertFalse(task_spec.parse_prompt(prompt)["llm"]["claude"], prompt)
+
+    def test_local_model_and_address(self):
+        spec = task_spec.parse_prompt("ollama qwen2.5-coder:14b로, 정확도 상관계수 7:3, 50세대")
+        self.assertEqual(spec["llm"]["local_model"], "qwen2.5-coder:14b")
+        self.assertEqual([c["weight"] for c in spec["objective"]["components"]], [0.7, 0.3])
+        self.assertEqual(spec["budget"]["max_generations"], 50)
+        spec = task_spec.parse_prompt("LM Studio http://localhost:1234/v1 with deepseek-coder:6.7b, accuracy")
+        self.assertEqual((spec["llm"]["local_api_base"], spec["llm"]["local_model"]),
+                         ("http://localhost:1234/v1", "deepseek-coder:6.7b"))
+
+    def test_validate_llm(self):
+        spec = task_spec.parse_prompt("정확도")
+        old = {k: v for k, v in spec.items() if k != "llm"}   # specs from before 1.6.0 have no llm section
+        self.assertEqual(task_spec.validate_spec(old), [])
+        spec["llm"]["claude_weight"] = 0
+        self.assertIn("llm.claude_weight must be in (0, 1]", task_spec.validate_spec(spec))
+        spec["llm"]["claude_weight"], spec["llm"]["local_api_base"] = 0.2, "localhost:11434"
+        self.assertIn("llm.local_api_base must be an http(s) URL", task_spec.validate_spec(spec))
+
+    def test_scaffold_switches_claude_on_and_off(self):
+        free = scaffold_config("정확도")
+        self.assertEqual(active_models(free), [("qwen2.5-coder:7b", "1.0")])
+        # The key reference sits only in comments, so loading never needs ANTHROPIC_API_KEY.
+        self.assertTrue(all(ln.lstrip().startswith("#") for ln in free.splitlines() if "ANTHROPIC_API_KEY" in ln))
+        mixed = scaffold_config("정확도, claude 30%, ollama qwen2.5-coder:14b")
+        self.assertEqual(active_models(mixed), [("qwen2.5-coder:14b", "0.7"), ("claude-sonnet-5-5", "0.3")])
+        self.assertIn('\n      api_key: "${ANTHROPIC_API_KEY}"', mixed)
+        self.assertEqual(active_models(scaffold_config("정확도, 클로드 100%")), [("claude-sonnet-5-5", "1.0")])
+        for config in (free, mixed):
+            config.encode("ascii")
+            try:
+                import yaml
+            except ImportError:
+                continue
+            models = yaml.safe_load(config)["llm"]["models"]
+            self.assertTrue(all(m["api_base"].startswith("http") for m in models))
+
+
+class DiversificationTests(unittest.TestCase):
+    CONFIG = (SCRIPTS / "templates" / "config.yaml").read_text(encoding="utf-8")
+    TEMPLATE = (SCRIPTS / "templates" / "prompts" / "diff_user.txt").read_text(encoding="utf-8")
+
+    def variations(self, key: str) -> list[str]:
+        import re
+        block = re.search(rf"^    {key}:\n((?:      - .*\n)+)", self.CONFIG, flags=re.M).group(1)
+        return re.findall(r'^      - "(.*)"$', block, flags=re.M)
+
+    def test_mode_a_and_b_share_the_directives(self):
+        evolve_local = load_evaluator(SCRIPTS / "templates" / "evolve_local.py", "evolve_local_div")
+        self.assertEqual(self.variations("directive"), evolve_local.DIRECTIVES)
+        self.assertEqual(len(self.variations("reasoning")), 2)
+        for line in self.variations("directive") + self.variations("reasoning"):
+            line.encode("ascii")
+            self.assertFalse(set("{}") & set(line), line)   # braces would break str.format in OpenEvolve
+
+    def test_prompt_template_slots(self):
+        import string
+        self.TEMPLATE.encode("ascii")   # OpenEvolve opens templates with the locale encoding
+        slots = {f for _, f, _, _ in string.Formatter().parse(self.TEMPLATE) if f}
+        # OpenEvolve 0.4.1 fills these; template_variations fill directive and reasoning first.
+        provided = {"metrics", "fitness_score", "feature_coords", "feature_dimensions", "improvement_areas",
+                    "evolution_history", "current_program", "language", "artifacts"}
+        self.assertEqual(slots - provided, {"directive", "reasoning"})
+        self.assertIn("\n  use_template_stochasticity: true\n", self.CONFIG)
+        self.assertIn('  template_dir: "prompts"', self.CONFIG)
+
+    def test_mode_a_records_directives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", str(ws)],
+                           check=True, capture_output=True)
+            self.assertTrue((ws / "prompts" / "diff_user.txt").exists())
+
+            def evolve(*args):
+                out = subprocess.run([sys.executable, str(ws / "evolve_local.py"), *args, "--workspace", str(ws)],
+                                     capture_output=True, text=True, encoding="utf-8", check=True)
+                return json.loads(out.stdout)
+
+            evolve("init")
+            picks = evolve("sample", "--seed", "1")
+            directive = picks[0]["directive"]
+            evolve_local = load_evaluator(ws / "evolve_local.py", "evolve_local_ws")
+            self.assertIn(directive, evolve_local.DIRECTIVES)
+            weak = ws / "weak.py"
+            weak.write_text(candidate(solve_block("    return []\n")), encoding="utf-8")
+            out = evolve("evaluate", "--candidate", str(weak), "--directive", directive, "--rationale", "weak")
+            self.assertEqual(out["evaluated"]["directive"], directive)
+            stats = evolve("status")["directive_stats"]
+            self.assertEqual(stats, {directive: {"tried": 1, "beat_parent": 0}})
+
+
 if __name__ == "__main__":
     unittest.main()
 

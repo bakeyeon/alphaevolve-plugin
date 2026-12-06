@@ -48,6 +48,15 @@ BUDGET_DEFAULTS: dict[str, Any] = {
     "plateau_generations": 10,
     "cascade": True,
 }
+# Mode B's LLMs. Free by default: a local model only. Claude is mixed in only when the prompt asks
+# for it, because every Claude call is billed. Match the model lines in config.yaml.
+LLM_DEFAULTS: dict[str, Any] = {
+    "local_model": "qwen2.5-coder:7b",
+    "local_api_base": "http://localhost:11434/v1",
+    "claude": False,
+    "claude_model": "claude-sonnet-5-5",
+    "claude_weight": 0.2,
+}
 MAX_RECOMMENDED_METRICS = 5   # more components blur what the search is optimising
 DEFAULT_FEATURES = ["complexity", "runtime_ms"]   # same as feature_dimensions in config.yaml
 
@@ -173,6 +182,53 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
         auto += ["dataset_path", "dataset_format"]
         notes.append("No data file named: the evaluator will use seeded random instances, like the "
                      "knapsack template. Set dataset_path if the task scores against a real file.")
+
+    # 1b. Mode B's LLMs. Read early and masked, so "qwen2.5-coder:14b" or "Claude 20%" is never
+    # taken as a weight, a budget or a ratio.
+    llm = dict(LLM_DEFAULTS)
+    # Model names are ASCII ("qwen2.5-coder:14b"); explicit classes, because \w also matches the
+    # Korean particle in "qwen2.5-coder:14b로".
+    name = r"[A-Za-z0-9_.\-]"
+    # The address goes first, so "localhost:1234" is never read as a model name.
+    base_m = t.find(r"(https?://[^\s\"'`]*(?:localhost|127\.0\.0\.1|:\d{2,5})[^\s\"'`]*)")
+    if base_m:
+        llm["local_api_base"] = base_m.group(1).rstrip(".,;)")
+        evidence["llm.local_api_base"] = t.said(base_m)
+    local_m = t.find(rf"(?:ollama|올라마|lm\s*studio|로컬\s*(?:llm|모델)?|\blocal\s*(?:llm|model)?\b)\s*(?:모델|model)?\s*"
+                     rf"(?:은|는|로|으로|을|를)?\s*[:=]?\s*[\"'`]?([A-Za-z0-9]{name}*(?:/{name}+)?:{name}+)") or \
+        t.find(rf"(?<![A-Za-z0-9_.\-/])([A-Za-z]{name}*:(?:\d+(?:\.\d+)?b|latest|{name}*\d+(?:\.\d+)?b{name}*))"
+               rf"(?![A-Za-z0-9_.\-])")
+    if local_m:
+        llm["local_model"] = local_m.group(1)
+        evidence["llm.local_model"] = t.said(local_m)
+    claude_w = t.find(r"(?:claude|클로드)\s*(?:api|모델|model)?\s*(?:비율|비중|share|weight|가중치)?\s*"
+                      r"(?:은|는|을|를|로|으로|도)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:%|퍼센트|프로)")
+    claude_off = t.find(r"(?:claude|클로드)\s*(?:api|모델|model)?\s*(?:는|은|도|를|을)?\s*(?:api\s*)?(?:과금\s*)?"
+                        r"(?:없이|빼고|말고|제외|안\s*(?:써|쓰|씀)|사용\s*안|off\b|끄|꺼)|(?:no|without)\s+claude")
+    claude_on = t.find(r"(?:claude|클로드)\s*(?:api|모델|model)?\s*(?:도|를|을|랑|와|과)?\s*"
+                       r"(?:섞|같이|함께|추가|켜|사용|써|쓰|mix|on\b|enable)"
+                       r"|(?:mix(?:\s+in)?|use|enable|add)\s+(?:the\s+)?claude")
+    if claude_w and not claude_off:
+        weight = round(_number(claude_w.group(1)) / 100, 4)
+        if 0 < weight <= 1:
+            llm["claude"], llm["claude_weight"] = True, weight
+            evidence["llm.claude_weight"] = evidence["llm.claude"] = t.said(claude_w)
+        else:
+            notes.append(f"Claude share {claude_w.group(1)}% is outside (0, 100]; "
+                         f"kept {LLM_DEFAULTS['claude_weight']:.0%}.")
+            claude_on = claude_w
+    if claude_off:
+        evidence["llm.claude"] = t.said(claude_off)
+    elif claude_on and not llm["claude"]:
+        llm["claude"] = True
+        evidence["llm.claude"] = t.said(claude_on)
+    if llm["claude"]:
+        share = "every call" if llm["claude_weight"] >= 1 else f"about {llm['claude_weight']:.0%} of the calls"
+        notes.append(f"Claude is mixed into Mode B: {share} go to the paid Claude API ({llm['claude_model']}). "
+                     f"Set ANTHROPIC_API_KEY before the run. Mode A is not affected.")
+    for key, value in LLM_DEFAULTS.items():
+        if f"llm.{key}" not in evidence and llm[key] == value:
+            auto.append(f"llm.{key}")
 
     # 2. Explicit task name.
     name_m = t.find(r"(?:task[\s_-]*name|태스크\s*(?:이름|명)|작업\s*(?:이름|명))\s*[:=]?\s*([A-Za-z0-9_-]+)")
@@ -519,6 +575,7 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
         },
         "vve_pipeline": vve,
         "budget": budget,
+        "llm": llm,
         "constraints": constraints,
         "auto_filled_defaults": sorted(set(auto)),
         "evidence": evidence,
@@ -533,6 +590,9 @@ _TOP = {"spec_version": str, "task_name": str, "source_prompt": str, "dataset_pa
         "guards": dict, "vve_pipeline": dict, "budget": dict, "constraints": list,
         "auto_filled_defaults": list, "evidence": dict, "review_notes": list}
 _BUDGET = {"max_generations": int, "concurrency": int, "plateau_generations": int, "cascade": bool}
+# Optional, so specs written before 1.6.0 stay valid; scaffold_evolve.py then uses LLM_DEFAULTS.
+_LLM = {"local_model": str, "local_api_base": str, "claude": bool, "claude_model": str,
+        "claude_weight": (int, float)}
 _GUARDS = {"max_code_chars": int, "timeout_seconds": (int, float), "held_out_ratio": (int, float),
            "held_out_seed": int, "group_split_key": str, "forbidden_imports": list,
            "blind_mode": bool, "deterministic_seed": int, "verification_mode": str,
@@ -570,9 +630,23 @@ def validate_spec(spec: Any) -> list[str]:
     errors = [f"null value at {p}" for p in _nulls(spec)]
     if errors:
         return errors
-    _typed(spec, _TOP, "", errors)
+    _typed({k: v for k, v in spec.items() if k != "llm"}, _TOP, "", errors)
     if errors:
         return errors
+    if "llm" in spec:
+        if not isinstance(spec["llm"], dict):
+            return ["llm must be an object"]
+        _typed(spec["llm"], _LLM, "llm.", errors)
+        if errors:
+            return errors
+        llm = spec["llm"]
+        if not 0 < llm["claude_weight"] <= 1:
+            errors.append("llm.claude_weight must be in (0, 1]")
+        if not re.fullmatch(r"https?://[!#-~]+", llm["local_api_base"]):   # printable ASCII, no quote
+            errors.append("llm.local_api_base must be an http(s) URL")
+        for key in ("local_model", "claude_model"):
+            if not llm[key].strip() or not llm[key].isascii() or '"' in llm[key]:
+                errors.append(f"llm.{key} must be a non-empty ASCII model name without quotes")
 
     if not re.fullmatch(r"[a-z0-9_]+", spec["task_name"]):
         errors.append("task_name must be lowercase letters, digits and underscores")
@@ -669,6 +743,10 @@ def spec_warnings(spec: dict) -> list[str]:
     b = spec["budget"]
     if b["plateau_generations"] >= b["max_generations"]:
         warnings.append("budget.plateau_generations is not below max_generations, so early stopping never fires")
+    llm = spec.get("llm", LLM_DEFAULTS)
+    if llm["claude"]:
+        warnings.append(f"llm.claude is on: about {min(llm['claude_weight'], 1):.0%} of Mode B's LLM calls go to "
+                        f"the paid Claude API; set it to false for a free run with the local model only")
     return warnings
 
 
