@@ -13,7 +13,7 @@ description: >-
 AlphaEvolve-style evolutionary algorithm discovery for coding agents (Claude Code, Antigravity, and similar). Two modes:
 
 1. **Mode A, agent-driven loop** (no extra API key): you, the agent, propose mutations; `evolve_local.py` scores them with `evaluator.py` and keeps the archive.
-2. **Mode B, OpenEvolve CLI**: scaffolds files that the `openevolve` package runs for long autonomous runs. Free by default with a local model (Ollama); Claude can be mixed in as an option, and only then do calls cost money.
+2. **Mode B, OpenEvolve CLI**: scaffolds files that the `openevolve` package runs for long autonomous runs. Free by default with a local model (Ollama); Claude can be mixed in as an option, and only then do calls cost money. `evolve_watch.py` runs it in the background and wakes you for progress, leaps and plateaus; at a plateau the user can bring you in to write some mutations (no API cost) or Claude (billed).
 
 ## First, check that evolution fits
 
@@ -133,10 +133,23 @@ OLLAMA_CONTEXT_LENGTH=16384 ollama serve         # PowerShell: $env:OLLAMA_CONTE
 Ollama's default context is short and it cuts long prompts off silently, so keep the longer context. Any other OpenAI-compatible local server works too (LM Studio: `http://localhost:1234/v1`).
 ```bash
 pip install openevolve
-python -m openevolve.cli ./evolve_workspace/initial_program.py ./evolve_workspace/evaluator.py \
-    --config ./evolve_workspace/config.yaml
+python ./evolve_workspace/evolve_watch.py start --workspace ./evolve_workspace     # OpenEvolve in the background
+python ./evolve_workspace/evolve_watch.py watch --workspace ./evolve_workspace     # run this as a background command
 ```
-The number of iterations comes from `max_iterations` in `config.yaml` (set from `budget.max_generations` when scaffolded with `--spec`). `--iterations N` overrides it; use it only for a short trial run. OpenEvolve calls `evaluate_stage1` / `evaluate_stage2` when `cascade_evaluation` is true and runs `parallel_evaluations` candidates at once.
+Run it through `evolve_watch.py`, not by calling `python -m openevolve.cli` and waiting: a run takes hours, and `watch` lets you report while it goes. `watch` blocks until there is news, then exits with one JSON report. Start it with your agent's background-command feature (Claude Code: `run_in_background`), so you are woken when it exits. Then act on `event`, follow `next`, and start `watch` again:
+- `progress` (every 15 minutes by default, `--report-every`): one line to the user (iteration, best score, children since the last improvement).
+- `leap` (a new best at least `--leap` 0.05 above the old one): a big jump is more often a cheat than a better algorithm. Read its code in `openevolve_output/leaps/`, score it with `evaluator.py <file> --held-out`, and tell the user what changed.
+- `plateau` (no improvement in `early_stopping_patience` children): tell the user and **ask** what to do. Never choose for them:
+  - keep going as is (free with the local model), or stop here;
+  - `--helper agent`: you write a share of the mutations yourself. No API bill, but the run waits on each of those calls until you answer;
+  - `--helper claude`: a share of the calls goes to the Claude API, billed, needs `ANTHROPIC_API_KEY`.
+  To bring one in: `stop` if the run is still going, then `start --resume --helper agent --iterations 10` (`--helper-share`, default 0.25). The run continues from the latest checkpoint (`checkpoint_interval` 5).
+- `question` (only with `--helper agent`): OpenEvolve waits for your reply. Read `display_prompt` in the `task_file`, which is exactly what an LLM would get, and write one reply with SEARCH/REPLACE blocks that follows its directive. Write from that prompt only, as in Mode A: never read the scoring data or the held-out split. Save it and run `answer --task <id> --file reply.txt`, then `watch` again. Answer promptly; an unanswered question holds up one worker for good.
+- `done`: the run ended (`exit.reason`: maximum iterations, early stopping, stopped, or crashed with `log_tail`). Report `openevolve_output/best/best_program.py`, checked with `--held-out`.
+
+`status` shows where the run stands without waiting; `stop` ends it. A fresh `start` refuses to run over an earlier run's output: continue it with `--resume`, or ask the user before moving `openevolve_output` away. In an agent without background commands, run `watch --max-wait 600` in a loop instead. Checked on Windows in Claude Code: the background run outlives the command that started it, and `stop` leaves no processes behind. Not yet checked in Antigravity.
+
+The number of iterations comes from `max_iterations` in `config.yaml` (set from `budget.max_generations` when scaffolded with `--spec`). `start --iterations N` overrides it; use it only for a short trial run or for a helper's stint. OpenEvolve calls `evaluate_stage1` / `evaluate_stage2` when `cascade_evaluation` is true and runs `parallel_evaluations` candidates at once. Plain `python -m openevolve.cli ./evolve_workspace/initial_program.py ./evolve_workspace/evaluator.py --config ./evolve_workspace/config.yaml` still works when no one needs reports.
 
 Before a Mode B run, adapt `config.yaml` too:
 - `prompt.system_message` is the only task description the LLM gets. Rewrite it for the user's problem: the signature to keep, the rules `verify()` enforces, that randomness must be seeded, and that imports and helpers go inside the EVOLVE-BLOCK. Keep the whole file ASCII: OpenEvolve reads it with the locale encoding, so one Korean character breaks loading on Korean Windows.
@@ -147,7 +160,7 @@ Before a Mode B run, adapt `config.yaml` too:
 - Prompt diversification: every LLM call fills the `{directive}` and `{reasoning}` slots of `prompts/diff_user.txt` with a random line from `prompt.template_variations` (the same directives as Mode A, plus "reason step by step" or "answer short"). Keep `use_template_stochasticity: true`, keep `prompts/` next to `config.yaml`, and keep the lines ASCII without curly braces. Adapt the directives to the user's problem if they want, in both `config.yaml` and `evolve_local.py`.
 - `llm.models` lists each model with its own `api_base`, `api_key` and `weight`; each call picks one by weight. The Claude entry is commented out unless `llm.claude` was true at scaffold time. To switch it on later, follow the comment in `config.yaml` and ask the user to set `ANTHROPIC_API_KEY` in their environment; never write keys into files, and never switch it on without the user asking.
 
-Checked with OpenEvolve 0.4.1 through full 8-iteration runs with a scripted stand-in LLM (`init_client` hook, no network, no key): worker processes on Windows, diffs, `enforce_evolve_blocks`, cascade, failures and artifacts in the prompt, every directive reaching the prompt with no slot left unfilled, and the local-only and local + Claude ensembles. A run with a real local model or Claude has not been done yet. Option names in `config.yaml` can differ between OpenEvolve versions, so check them against the installed version.
+Checked with OpenEvolve 0.4.1 through full 8-iteration runs with a scripted stand-in LLM (`init_client` hook, no network, no key): worker processes on Windows, diffs, `enforce_evolve_blocks`, cascade, failures and artifacts in the prompt, every directive reaching the prompt with no slot left unfilled, the local-only and local + Claude ensembles, and `evolve_watch.py` end to end (background run, leap, plateau, progress, early-stopping `done`, `stop`, `--resume --helper agent` with questions answered through the manual queue and their children scored). A run with a real local model or Claude has not been done yet. Option names in `config.yaml` can differ between OpenEvolve versions, so check them against the installed version.
 
 ## Reference repositories
 - DeepMind results: `https://github.com/google-deepmind/alphaevolve_results`

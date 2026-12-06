@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.7.0 (2026-12-06)
+
+Mode B runs in the background, reports to the agent, and lets the user bring in help at a plateau.
+- New `evolve_watch.py` (scaffolded into every workspace):
+  - `start` writes `openevolve_output/run_config.yaml` (config.yaml plus OpenEvolve's evolution trace,
+    with code and failures, and any helper) and launches OpenEvolve in the background under a small
+    supervisor that records why the run ended in `run_exit.json`. A fresh start refuses to run over an
+    earlier run's output; `--resume` continues from the latest checkpoint.
+  - `watch` blocks until there is news and exits with one JSON report: `progress` (every 15 minutes),
+    `leap` (a new best at least 0.05 above the old one; its code is saved to `leaps/` for a cheat check),
+    `plateau` (no improvement in `early_stopping_patience` children, reported once), `question` or
+    `done`, each with what to do next. Run as a background command, it wakes the agent.
+  - Helpers, chosen by the user: `--helper agent` routes `--helper-share` (default 0.25) of the calls to
+    the agent session through OpenEvolve's manual mode (no API cost; the agent answers with
+    `answer --task ID --file reply.txt`), `--helper claude` to the Claude API (billed, needs
+    `ANTHROPIC_API_KEY`). The configured models keep their ratio in the remaining share.
+  - `status` and `stop` (on Windows the whole process tree is ended).
+- `config.yaml`: `checkpoint_interval` 5 (was 10). OpenEvolve keeps no extra checkpoint on an early stop,
+  so a smaller interval loses less when a run is resumed with a helper.
+- Checked with OpenEvolve 0.4.1 and the scripted LLM on Windows: a detached run outlived the command that
+  started it; watch reported leap, plateau, progress and done (early stopping); stop ended every process;
+  a resumed run with `--helper agent` queued three questions, they were answered, and their children were
+  evaluated.
+
 ## 1.6.0 (2026-12-06)
 
 Mode B runs free by default, and both modes get AlphaEvolve-style prompt diversification.

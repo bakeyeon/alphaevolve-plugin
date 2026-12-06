@@ -27,7 +27,8 @@
 #     Korean (or other non-English) locale one non-ASCII character makes loading fail.
 max_iterations: 50        # number of mutate-and-evaluate rounds: the hard budget
 early_stopping_patience: null  # stop after this many iterations without improvement; null = never
-checkpoint_interval: 10   # save the population every N iterations, so a run can resume
+checkpoint_interval: 5    # save the population every N iterations, so a run can resume (evolve_watch.py
+                          # start --resume); an early stop keeps only the last one, so keep it small
 log_level: INFO
 # Undo LLM edits outside the EVOLVE-BLOCK before evaluating (OpenEvolve 0.4+). evaluator.py also
 # rejects them (CHECK_OUTSIDE_BLOCK); this saves the evaluation and keeps the rest of the edit.
