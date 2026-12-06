@@ -13,7 +13,7 @@ description: >-
 AlphaEvolve-style evolutionary algorithm discovery for coding agents (Claude Code, Antigravity, and similar). Two modes:
 
 1. **Mode A, agent-driven loop** (no extra API key): you, the agent, propose mutations; `evolve_local.py` scores them with `evaluator.py` and keeps the archive.
-2. **Mode B, OpenEvolve CLI**: scaffolds files that the `openevolve` package runs for long autonomous runs (needs an LLM API key).
+2. **Mode B, OpenEvolve CLI**: scaffolds files that the `openevolve` package runs for long autonomous runs. Free by default with a local model (Ollama); Claude can be mixed in as an option, and only then do calls cost money.
 
 ## First, check that evolution fits
 
@@ -78,7 +78,9 @@ python "<path-to-this-skill>/scripts/task_spec.py" validate ./task_spec.json
 ```
 `validate` also lists `warnings`: allowed but worth a look (more than five metrics, a metric weighing under 0.05, a plateau limit that can never fire).
 
-`budget` is the cost limit the user agrees to before the run: `max_generations` (default 50 children), `plateau_generations` (default 10: stop after that many children in a row without improvement), `concurrency` (default 4 evaluations at once) and `cascade` (default on). Read from words like "100세대", "병렬 8", "15세대 동안 개선 없으면", "cascade 끄기". Confirm `max_generations` with the user when it is a default: in Mode B every generation is a paid API call.
+`budget` is the cost limit the user agrees to before the run: `max_generations` (default 50 children), `plateau_generations` (default 10: stop after that many children in a row without improvement), `concurrency` (default 4 evaluations at once) and `cascade` (default on). Read from words like "100세대", "병렬 8", "15세대 동안 개선 없으면", "cascade 끄기". Confirm `max_generations` with the user when it is a default: in Mode B every generation is one LLM call, which takes time on a local model and costs money on Claude.
+
+`llm` picks Mode B's models: `local_model` (default `qwen2.5-coder:7b`) at `local_api_base` (default Ollama, `http://localhost:11434/v1`), and `claude` (default **false**). It turns on only when the user asks for it in words ("클로드도 섞어서", "use Claude", "claude 30%"); then `claude_weight` (default 0.2) of the calls go to `claude_model` and are billed. Never switch it on yourself: this plugin's default is a run with no API cost. Addressing you ("클로드, ...") is not a request for the API. Specs from before 1.6.0 have no `llm` section; the defaults apply.
 
 Spec rules that the evaluator must follow:
 - `combined_score` is always higher-is-better and in [0, 1]: map each `objective.components[]` value with its `transform` (`identity`, `(x+1)/2` for correlations, `1-x` for error rates, `1/(1+x)` for unbounded errors), then take the weighted sum.
@@ -93,7 +95,7 @@ python "<path-to-this-skill>/scripts/scaffold_evolve.py" --target-dir ./evolve_w
 # or, without a spec:
 python "<path-to-this-skill>/scripts/scaffold_evolve.py" --target-dir ./evolve_workspace --task-name my_optimization
 ```
-The templates are a 0/1 knapsack example (`scripts/templates/`). Rewrite `initial_program.py`, `make_instances`, `reference_solve` and the scoring in `evaluator.py` for the user's problem. Existing files are never overwritten. With `--spec`, the spec is copied into the workspace and its guards are written into the new `evaluator.py` knobs (`SEED`, `HELD_OUT_SEED`, `TIMEOUT_S`, `MAX_CODE_CHARS`, `BLIND_MODE`, `FAILURE_SCORE`, `FORBIDDEN_IMPORTS`, `EMIT_INSIGHTS`, `VERIFY_MODE`, `CHECK_OUTSIDE_BLOCK`, `BLOCK_INTROSPECTION`, `CHECK_DETERMINISM`, `CASCADE`), and its budget into `config.yaml` (`max_iterations`, `early_stopping_patience`, `parallel_evaluations`, `cascade_evaluation`, and an evaluator timeout above the inner limits); the metrics, data loading, held-out split and insights still have to be written from the spec.
+The templates are a 0/1 knapsack example (`scripts/templates/`). Rewrite `initial_program.py`, `make_instances`, `reference_solve` and the scoring in `evaluator.py` for the user's problem. Existing files are never overwritten. With `--spec`, the spec is copied into the workspace and its guards are written into the new `evaluator.py` knobs (`SEED`, `HELD_OUT_SEED`, `TIMEOUT_S`, `MAX_CODE_CHARS`, `BLIND_MODE`, `FAILURE_SCORE`, `FORBIDDEN_IMPORTS`, `EMIT_INSIGHTS`, `VERIFY_MODE`, `CHECK_OUTSIDE_BLOCK`, `BLOCK_INTROSPECTION`, `CHECK_DETERMINISM`, `CASCADE`), and its budget and models into `config.yaml` (`max_iterations`, `early_stopping_patience`, `parallel_evaluations`, `cascade_evaluation`, an evaluator timeout above the inner limits, the local model, and the Claude entry switched on only when `llm.claude` is true); the metrics, data loading, held-out split and insights still have to be written from the spec.
 
 ### Step 2: Verify the baseline
 ```bash
@@ -109,12 +111,13 @@ python ./evolve_workspace/evolve_local.py init     --workspace ./evolve_workspac
 python ./evolve_workspace/evolve_local.py sample   --workspace ./evolve_workspace -k 3
 python ./evolve_workspace/evolve_local.py evaluate --workspace ./evolve_workspace \
     --candidate ./evolve_workspace/candidates/next.py --parent-id gen_000 \
+    --directive "Try a different algorithmic idea instead of tuning the current one." \
     --rationale "Replaced greedy selection with DP over capacity"
 python ./evolve_workspace/evolve_local.py status   --workspace ./evolve_workspace
 ```
 Each generation:
-1. `sample` returns top scorers (`exploit`) and a few diverse valid picks (`explore`). Read the parent code and its metrics, especially `insights`: aim the next mutation at the weakest slice it names.
-2. Write one child that changes **one idea**: an algorithmic change, a mathematical insight, or a structural rewrite of the EVOLVE-BLOCK. Write the rationale before running it.
+1. `sample` returns top scorers (`exploit`) and a few diverse valid picks (`explore`), each with a `directive` drawn at random. Read the parent code and its metrics, especially `insights`: aim the next mutation at the weakest slice it names.
+2. Write one child that changes **one idea** and **follows its parent's directive** (a different algorithm, a simplification, tuning only, combining ideas, edge cases). This is AlphaEvolve's prompt diversification: without it, every child of a parent tends to get the same kind of edit. Write the rationale before running it, and pass the directive to `evaluate --directive`; `status` then shows `directive_stats` (how often each directive was tried and beat its parent).
 3. `evaluate` it, read `delta_vs_parent`, `insights`, any `flags`, `cascade` (whether it stopped at stage 1), and for a rejected child its `stage` and `error`, and use them as feedback for the next mutation.
 4. If the agent supports subagents, generate up to `budget.concurrency` children from different parents in parallel, then evaluate them one by one.
 5. Read `progress` in every `evaluate` result. When it has `stop_suggested`, stop, unless the user agreed to go on. `evaluate` refuses to run past `budget.max_generations`; raise it only with the user's consent.
@@ -122,6 +125,12 @@ Each generation:
 Without a `task_spec.json`, stop when the score plateaus for several generations or hits the reference optimum. Then run `status --held-out` to verify that `best_program.py` generalises to the held-out split, present a generation table, and explain **why** the best program works. Flag improvements you cannot explain or that drop sharply on `held_out_metrics`: they may have overfitted the evolution instances.
 
 #### Mode B: OpenEvolve CLI
+The default LLM is a local model, so the run is free. Before the first run, ask the user to set it up (you cannot install it for them):
+```bash
+ollama pull qwen2.5-coder:7b                     # or the model named in llm.local_model
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve         # PowerShell: $env:OLLAMA_CONTEXT_LENGTH = "16384"; ollama serve
+```
+Ollama's default context is short and it cuts long prompts off silently, so keep the longer context. Any other OpenAI-compatible local server works too (LM Studio: `http://localhost:1234/v1`).
 ```bash
 pip install openevolve
 python -m openevolve.cli ./evolve_workspace/initial_program.py ./evolve_workspace/evaluator.py \
@@ -135,10 +144,10 @@ Before a Mode B run, adapt `config.yaml` too:
 - OpenEvolve's prompt shows a parent's `combined_score` but not its other metrics, and it drops non-numeric metrics when it merges cascade stages. So when OpenEvolve is the caller, `evaluate`, `evaluate_stage1` and `evaluate_stage2` return an `EvaluationResult` that also carries the insights as an artifact, which the next prompt shows under "Last Execution Output" (the weakest slice, or why a program failed). Keep `_for_caller()` if you rewrite them.
 - Every result, failures included, must contain every `feature_dimensions` metric, or OpenEvolve drops it. The template's failures report `complexity` (code length) and `runtime_ms` 0.0.
 - On Windows, run with `$env:PYTHONUTF8 = "1"`: OpenEvolve's log messages contain emoji that the console encoding cannot print, and UTF-8 mode also makes it read `config.yaml` as UTF-8.
+- Prompt diversification: every LLM call fills the `{directive}` and `{reasoning}` slots of `prompts/diff_user.txt` with a random line from `prompt.template_variations` (the same directives as Mode A, plus "reason step by step" or "answer short"). Keep `use_template_stochasticity: true`, keep `prompts/` next to `config.yaml`, and keep the lines ASCII without curly braces. Adapt the directives to the user's problem if they want, in both `config.yaml` and `evolve_local.py`.
+- `llm.models` lists each model with its own `api_base`, `api_key` and `weight`; each call picks one by weight. The Claude entry is commented out unless `llm.claude` was true at scaffold time. To switch it on later, follow the comment in `config.yaml` and ask the user to set `ANTHROPIC_API_KEY` in their environment; never write keys into files, and never switch it on without the user asking.
 
-Checked with OpenEvolve 0.4.1 through a full 8-iteration run with a scripted stand-in LLM (`init_client` hook, no API key): worker processes on Windows, diffs, `enforce_evolve_blocks`, cascade, failures and artifacts in the prompt. A run with a real LLM has not been done yet.
-
-Needs an API key for an OpenAI-compatible endpoint. The template uses the Claude API: `config.yaml` reads `ANTHROPIC_API_KEY` through `api_key: "${ANTHROPIC_API_KEY}"`. To use another provider, change `api_base`, the model names and that variable together. Ask the user to set the key in their environment; never write keys into files. Option names in `config.yaml` can differ between OpenEvolve versions, so check them against the installed version.
+Checked with OpenEvolve 0.4.1 through full 8-iteration runs with a scripted stand-in LLM (`init_client` hook, no network, no key): worker processes on Windows, diffs, `enforce_evolve_blocks`, cascade, failures and artifacts in the prompt, every directive reaching the prompt with no slot left unfilled, and the local-only and local + Claude ensembles. A run with a real local model or Claude has not been done yet. Option names in `config.yaml` can differ between OpenEvolve versions, so check them against the installed version.
 
 ## Reference repositories
 - DeepMind results: `https://github.com/google-deepmind/alphaevolve_results`

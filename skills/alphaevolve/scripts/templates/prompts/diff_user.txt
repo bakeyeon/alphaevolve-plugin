@@ -1,0 +1,33 @@
+# Current Program Information
+- Fitness: {fitness_score}
+- Feature coordinates: {feature_coords}
+- Focus areas: {improvement_areas}
+
+{artifacts}
+
+# Program Evolution History
+{evolution_history}
+
+# Current Program
+```{language}
+{current_program}
+```
+
+# Task for this round
+{directive}
+{reasoning}
+Programs with a similar fitness but different {feature_dimensions} are also worth keeping.
+
+# Answer format
+Write each change as a SEARCH/REPLACE block. The SEARCH part must copy lines of the current
+program exactly, and only lines between EVOLVE-BLOCK-START and EVOLVE-BLOCK-END may change:
+
+<<<<<<< SEARCH
+    total = 0
+    for x in values:
+        total += x
+=======
+    total = sum(values)
+>>>>>>> REPLACE
+
+You may give several blocks. Do not rewrite the whole program.

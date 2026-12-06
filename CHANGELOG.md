@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.0 (2026-12-06)
+
+Mode B runs free by default, and both modes get AlphaEvolve-style prompt diversification.
+- `config.yaml`: the LLM is now a local model served by Ollama (`qwen2.5-coder:7b` at
+  `http://localhost:11434/v1`), listed in `llm.models` with its own address, key and weight. A run needs
+  no API key and costs nothing. Claude is an optional second entry, commented out by default; switched
+  on, it takes `claude_weight` (default 0.2) of the calls, and only those are billed. The file explains
+  how to start Ollama with a long enough context (`OLLAMA_CONTEXT_LENGTH`), because Ollama cuts long
+  prompts off silently.
+- `task_spec.py`: new `llm` section (`local_model`, `local_api_base`, `claude`, `claude_model`,
+  `claude_weight`). Claude turns on only when the request asks for it ("클로드도 섞어서", "use Claude",
+  "claude 30%"); "클로드 API 과금 없이" or simply addressing Claude keeps it off. A model tag
+  ("ollama qwen2.5-coder:14b") and a local address are read too. `validate` warns while Claude is on.
+  The section is optional, so older specs stay valid.
+- `scaffold_evolve.py`: writes the local model into `config.yaml` and switches the Claude entry on only
+  when `llm.claude` is true (a Claude share of 100% drops the local model). Also copies
+  `prompts/diff_user.txt`.
+- Prompt diversification: `prompts/diff_user.txt` (OpenEvolve's user prompt, rewritten) has `{directive}`
+  and `{reasoning}` slots that OpenEvolve fills per call from `prompt.template_variations`: six
+  directives (a different algorithm, simplify, tune only, combine ideas, fix edge cases, aim at the
+  weakest case) and "reason step by step" or "answer short". In Mode A, `evolve_local.py sample` gives
+  each parent a directive from the same list, `evaluate --directive` records it, and `status` reports
+  `directive_stats` (tried, beat parent).
+- Checked with OpenEvolve 0.4.1 and the scripted stand-in LLM: all six directives and both reasoning
+  lines reached the prompts with no slot left unfilled; the default ensemble called only the local model
+  and the Claude-on ensemble called both. Not yet run against a real local model or Claude.
+
 ## 1.5.2 (2026-12-06)
 
 Fixes found in a full OpenEvolve 0.4.1 run (8 iterations, worker processes on Windows) with a scripted

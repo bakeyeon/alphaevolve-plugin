@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Scaffolds an AlphaEvolve / OpenEvolve optimization workspace from ./templates.
 
-Creates initial_program.py, evaluator.py, config.yaml and evolve_local.py.
+Creates initial_program.py, evaluator.py, config.yaml, evolve_local.py and
+prompts/diff_user.txt (OpenEvolve's prompt with the diversification slots).
 Existing files are never overwritten.
 
 With --spec task_spec.json (made by task_spec.py), the spec is copied into the workspace
@@ -9,8 +10,10 @@ and its guard values are written into the new evaluator.py knobs (SEED, HELD_OUT
 TIMEOUT_S, MAX_CODE_CHARS, BLIND_MODE, FAILURE_SCORE, FORBIDDEN_IMPORTS, EMIT_INSIGHTS,
 VERIFY_MODE, CHECK_OUTSIDE_BLOCK, BLOCK_INTROSPECTION, CHECK_DETERMINISM, CASCADE) and into
 config.yaml (evaluator timeout, max_iterations, max_code_length, early_stopping_patience,
-parallel_evaluations, cascade_evaluation). evolve_local.py reads the spec's budget from the workspace copy. Metrics, data loading and slice labels still have to be written
-by hand (or by the agent) from the spec: the template is a knapsack example.
+parallel_evaluations, cascade_evaluation, and the LLM models: the local model, plus Claude only
+when llm.claude is true). evolve_local.py reads the spec's budget from the workspace copy.
+Metrics, data loading and slice labels still have to be written by hand (or by the agent) from
+the spec: the template is a knapsack example.
 """
 
 import argparse
@@ -21,10 +24,14 @@ import shutil
 import sys
 from pathlib import Path
 
+# task_spec.py sits next to this script: same validation rules and LLM defaults.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_spec import LLM_DEFAULTS, validate_spec  # noqa: E402
+
 # Templates live next to this script, so it works no matter which directory you run it from.
 TEMPLATES = Path(__file__).resolve().parent / "templates"
-# The four files a workspace needs. Edit the copies in the workspace, not the templates.
-FILES = ("initial_program.py", "evaluator.py", "config.yaml", "evolve_local.py")
+# The files a workspace needs. Edit the copies in the workspace, not the templates.
+FILES = ("initial_program.py", "evaluator.py", "config.yaml", "evolve_local.py", "prompts/diff_user.txt")
 
 
 def _set_knob(source: str, name: str, value) -> str:
@@ -70,6 +77,35 @@ def _config_from_spec(spec: dict) -> str:
     source = _set_yaml(source, r"^(early_stopping_patience: )(\S+)", str(budget["plateau_generations"]))
     source = _set_yaml(source, r"^(  parallel_evaluations: )(\d+)", str(budget["concurrency"]))
     source = _set_yaml(source, r"^(  cascade_evaluation: )(\S+)", "true" if budget["cascade"] else "false")
+    return _llm_from_spec(source, {**LLM_DEFAULTS, **spec.get("llm", {})})
+
+
+def _marked(source: str, name: str) -> re.Match:
+    """The lines between `    # NAME-START` and `    # NAME-END` in config.yaml's llm.models."""
+    m = re.search(rf"^    # {name}-START\n(.*?)^    # {name}-END\n", source, flags=re.M | re.S)
+    if not m:
+        raise SystemExit(f"config template has no {name}-START / {name}-END block")
+    return m
+
+
+def _llm_from_spec(source: str, llm: dict) -> str:
+    """Writes the local model, and switches the Claude entry on only when llm.claude is true.
+    Weights: local 1 - claude_weight, Claude claude_weight. A Claude weight of 1 drops the local model."""
+    weight = llm["claude_weight"] if llm["claude"] else 0.0
+    local = _marked(source, "LOCAL")
+    body = local.group(1)
+    body = _set_yaml(body, r'^(    - name: )("[^"\n]*")', f'"{llm["local_model"]}"')
+    body = _set_yaml(body, r'^(      api_base: )("[^"\n]*")', f'"{llm["local_api_base"]}"')
+    body = _set_yaml(body, r"^(      weight: )(\S+)", f"{round(1 - weight, 4)}")
+    if weight >= 1:
+        body = ""   # Claude only: the user asked for every call to go to Claude
+    source = source[:local.start(1)] + body + source[local.end(1):]
+    if llm["claude"]:
+        claude = _marked(source, "CLAUDE")
+        body = re.sub(r"^    # ?", "    ", claude.group(1), flags=re.M)   # uncomment
+        body = _set_yaml(body, r'^(    - name: )("[^"\n]*")', f'"{llm["claude_model"]}"')
+        body = _set_yaml(body, r"^(      weight: )(\S+)", f"{round(weight, 4)}")
+        source = source[:claude.start(1)] + body + source[claude.end(1):]
     return source
 
 
@@ -91,6 +127,7 @@ def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_pa
             dest.write_text(generated[name], encoding="utf-8", newline="")
             created.append(str(dest))
         else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(TEMPLATES / name, dest)
             created.append(str(dest))
     result = {"task": task_name, "workspace": str(target_dir.resolve()),
@@ -111,8 +148,15 @@ def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_pa
         result["applied_from_spec"]["failure_score"] = spec["objective"]["failure_score"]
         result["applied_from_spec"]["emit_slice_insights"] = spec["vve_pipeline"]["emit_slice_insights"]
         result["applied_from_spec"]["budget"] = spec["budget"]
+        llm = {**LLM_DEFAULTS, **spec.get("llm", {})}
+        result["applied_from_spec"]["llm"] = llm
         if str(target_dir / "config.yaml") in skipped:
-            result["warning_config"] = "config.yaml already existed, so the spec's budget was not applied to it"
+            result["warning_config"] = ("config.yaml already existed, so the spec's budget and LLM settings "
+                                        "were not applied to it")
+        elif llm["claude"]:
+            result["note_llm"] = (f"Mode B mixes in Claude ({llm['claude_model']}, weight {llm['claude_weight']}): "
+                                  f"those calls are billed. Set ANTHROPIC_API_KEY before the run, or set "
+                                  f"llm.claude to false and scaffold again for a free run.")
         vve = spec["vve_pipeline"]
         if not (vve["validate_output_type"] and vve["reject_nan_inf"]):
             result["note"] = ("the template's validate() stage always checks output types and NaN/inf; "
@@ -128,9 +172,6 @@ def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_pa
 
 
 def _load_spec(path: Path) -> dict:
-    # task_spec.py sits next to this script; import it for the same validation rules.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from task_spec import validate_spec
     try:
         spec = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
