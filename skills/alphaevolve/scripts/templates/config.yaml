@@ -63,7 +63,8 @@ database:
   num_islands: 4        # separate sub-populations that evolve apart, which preserves diversity
   # MAP-Elites keeps the best program in each cell of a grid built from these features,
   # so a short or fast program survives even if a longer one scores slightly higher.
-  # Must match metric names returned by evaluator.py
+  # Must match metric names returned by evaluator.py, for every result including failures:
+  # OpenEvolve drops a result that lacks one (the template's failures report both).
   feature_dimensions:
     - "complexity"
     - "runtime_ms"

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.2 (2026-12-06)
+
+Fixes found in a full OpenEvolve 0.4.1 run (8 iterations, worker processes on Windows) with a scripted
+stand-in LLM plugged in through OpenEvolve's `init_client` hook, so no API key was needed.
+- `evaluator.py`: failed candidates now report `complexity` (code length) and `runtime_ms` (0.0).
+  OpenEvolve places every result on the MAP-Elites grid and dropped failures with "Feature dimension
+  'runtime_ms' ... not found", so their reason never reached the database or the prompt.
+- `evaluator.py`: when OpenEvolve is the caller, `evaluate` and `evaluate_stage1` also return an
+  `EvaluationResult` with the insights as an artifact (1.5.1 did this for `evaluate_stage2` only).
+  OpenEvolve's prompt shows a parent's score but not its other metrics, so for a failed or stage-1-only
+  parent the LLM saw only "Fitness: -1.0" and not why. The plain dict is still returned to
+  `evolve_local.py`, the command line and tests.
+- `SKILL.md`: on Windows, run OpenEvolve with `PYTHONUTF8=1` (its log messages contain emoji the console
+  cannot print); failures must carry every feature dimension.
+
 ## 1.5.1 (2026-12-06)
 
 Fixes found by driving OpenEvolve 0.4.1's own evaluator and prompt builder (no LLM calls).

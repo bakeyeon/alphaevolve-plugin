@@ -407,45 +407,62 @@ def slice_report(cases: list, ratios: list[float], optimal: list[bool]) -> tuple
     return metrics, insights
 
 
-def evaluate(program_path: str, held_out: bool = False) -> dict[str, Any]:
+def _for_caller(metrics: dict[str, Any]):
+    """The metrics dict, or, when OpenEvolve is the caller, an EvaluationResult that also carries the
+    insights as an artifact.
+
+    OpenEvolve's prompt shows a parent's combined_score but not its other metrics, and it drops
+    non-numeric metrics when it merges cascade stages. Artifacts are the one channel that reaches
+    the next prompt ("Last Execution Output"), so without this the LLM never learns why a program
+    failed or which slice is weakest. OpenEvolve is the caller when it is already imported in this
+    process; evolve_local.py, the command line and tests get the plain dict."""
+    if "openevolve.evaluation_result" not in sys.modules:
+        return metrics
+    from openevolve.evaluation_result import EvaluationResult
+    lines = [f"[{i['label']}] {i['text']}" for i in metrics.get("insights", [])]
+    return EvaluationResult(metrics=metrics, artifacts={"insights": "\n".join(lines)} if lines else {})
+
+
+def evaluate(program_path: str, held_out: bool = False):
     """Evaluates a candidate program and returns metrics including combined_score (higher is better).
+    Called by OpenEvolve, it returns an EvaluationResult instead (see _for_caller).
 
     Args:
         program_path: Path to the candidate .py file.
         held_out: If True, evaluates on HELD_OUT_SEED (unseen during evolution) to check generalisation.
     """
-    return _evaluate(program_path, held_out=held_out, quick=False)
+    return _for_caller(_evaluate(program_path, held_out=held_out, quick=False))
 
 
-def evaluate_stage1(program_path: str) -> dict[str, Any]:
+def evaluate_stage1(program_path: str):
     """Cascade stage 1: static checks plus the first CASCADE_QUICK_N instances and the edge cases,
     without the second determinism run. It costs a fraction of a full evaluation and filters out
     broken or weak candidates. OpenEvolve calls it by this name when cascade_evaluation is on and
     runs evaluate_stage2 only if combined_score >= cascade_thresholds[0]; evolve_local.py runs the
     full evaluation only if this score is at least CASCADE_RATIO x the best score so far."""
-    return _evaluate(program_path, held_out=False, quick=True)
+    return _for_caller(_evaluate(program_path, held_out=False, quick=True))
 
 
 def evaluate_stage2(program_path: str):
-    """Cascade stage 2: the full evaluation. Its metrics replace stage 1's.
-
-    OpenEvolve keeps only numeric metrics when it merges the two stages, so the `insights` list
-    would never reach the LLM for a candidate that passed stage 1. When OpenEvolve is installed,
-    this returns an EvaluationResult that also carries the insights as an artifact, which
-    OpenEvolve puts into the next prompt. Without OpenEvolve it returns the plain dict."""
-    metrics = evaluate(program_path)
-    try:
-        from openevolve.evaluation_result import EvaluationResult
-    except ImportError:
-        return metrics
-    lines = [f"[{i['label']}] {i['text']}" for i in metrics.get("insights", [])]
-    return EvaluationResult(metrics=metrics, artifacts={"insights": "\n".join(lines)} if lines else {})
+    """Cascade stage 2: the full evaluation. Its metrics replace stage 1's."""
+    return _for_caller(_evaluate(program_path, held_out=False, quick=False))
 
 
 def _evaluate(program_path: str, held_out: bool, quick: bool) -> dict[str, Any]:
     """One evaluation: the full one, or the cheap cascade stage 1 (quick=True)."""
-    # Static checks: cheap, and they need no run.
     code = Path(program_path).read_text(encoding="utf-8")
+    metrics = _evaluate_code(program_path, code, held_out, quick)
+    if not metrics.get("valid"):
+        # OpenEvolve places every result, failures too, on the MAP-Elites grid by the
+        # feature_dimensions in config.yaml, and drops a result that lacks one. A failure gets
+        # its code length and the lowest runtime, so it never stretches the runtime scale.
+        metrics.setdefault("complexity", len(code))
+        metrics.setdefault("runtime_ms", 0.0)
+    return metrics
+
+
+def _evaluate_code(program_path: str, code: str, held_out: bool, quick: bool) -> dict[str, Any]:
+    # Static checks: cheap, and they need no run.
     if len(code) > MAX_CODE_CHARS:
         return _fail(f"code too long ({len(code)} chars > {MAX_CODE_CHARS}): rules must stay general, "
                      f"not memorise items", "static")
