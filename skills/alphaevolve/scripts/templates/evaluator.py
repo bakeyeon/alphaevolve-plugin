@@ -537,10 +537,12 @@ def _run(program_path: str, cases: list, repeats: int, hash_seed: str) -> dict[s
     """Runs the candidate on every case in a child process. Returns the runner's output,
     or _fail() metrics (which contain "error") if it timed out, crashed or answered differently
     between repeats."""
-    env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+    # Disable bytecode caching (-B / PYTHONDONTWRITEBYTECODE): if the same candidate path is
+    # overwritten within one second with the same byte length, a stale .pyc would otherwise run.
+    env = dict(os.environ, PYTHONHASHSEED=hash_seed, PYTHONDONTWRITEBYTECODE="1")
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", _RUNNER, str(program_path), str(repeats), "1" if BLIND_MODE else "0"],
+            [sys.executable, "-B", "-c", _RUNNER, str(program_path), str(repeats), "1" if BLIND_MODE else "0"],
             input=json.dumps(cases),
             capture_output=True,
             text=True,

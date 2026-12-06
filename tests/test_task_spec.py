@@ -607,9 +607,11 @@ class LLMBackendTests(unittest.TestCase):
         # qwen2.5-coder:1.5b wrote no applicable diff in 16 tries, but 6 of 8 full rewrites were valid.
         scaffold = load_evaluator(SCRIPTS / "scaffold_evolve.py", "scaffold_small")
         self.assertEqual([scaffold.is_small_model(n) for n in
-                          ("qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "llama3.2:1b", "qwen2.5-coder:7b",
-                           "deepseek-coder:6.7b", "qwen2.5-coder:latest", "gemma3:270m")],
-                         [True, True, True, False, False, False, False])
+                          ("qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "llama3.2:1b", "gemma3:270m",
+                           "smollm2:135m", "qwen2.5-coder-1.5b", "llama-3.2-3b-instruct",
+                           "qwen2.5-coder:7b", "deepseek-coder:6.7b", "qwen2.5-coder:latest",
+                           "qwen2.5-coder-7b-instruct", "qwen3-coder:30b-a3b")],
+                         [True, True, True, True, True, True, True, False, False, False, False, False])
         self.assertIn("\ndiff_based_evolution: false", scaffold_config("정확도, ollama qwen2.5-coder:1.5b"))
         self.assertIn("\ndiff_based_evolution: true", scaffold_config("정확도"))
         self.assertIn("\ndiff_based_evolution: true", scaffold_config("정확도, qwen2.5-coder:1.5b, 클로드 100%"))
@@ -630,6 +632,8 @@ class DiversificationTests(unittest.TestCase):
         for line in self.variations("directive") + self.variations("reasoning"):
             line.encode("ascii")
             self.assertFalse(set("{}") & set(line), line)   # braces would break str.format in OpenEvolve
+        # Reasoning lines are shared with full_rewrite_user.txt, so they must stay format-neutral.
+        self.assertFalse(any("diff" in line.lower() for line in self.variations("reasoning")))
 
     def test_prompt_template_slots(self):
         import string
@@ -753,10 +757,53 @@ class WatchTests(unittest.TestCase):
         state, events, details = self.watch.scan(self.out, state, 0.1, 4, 1e9, 2.0)
         self.assertEqual(events, ["failing"])
         self.assertEqual(details["failing"]["in_a_row"], 5)
+        self.assertEqual(details["failing"]["recent_errors"], {
+            "Unmatched SEARCH/REPLACE delimiter outside a diff block": 3,
+            "None of the 1 SEARCH block(s) matched the parent program": 2,
+        })
         self.assertEqual(state["iteration"], 8)
         fail(9)
         _, events, _ = self.watch.scan(self.out, state, 0.1, 4, 1e9, 3.0)
         self.assertEqual(events, [])   # reported once
+
+    def test_status_does_not_write_leaps_and_claude_custom_fields_preserved(self):
+        import contextlib
+        import io
+        (self.out / "watch_state.json").write_text(json.dumps({"run_id": "r1", "best": None, "last_report": 0.0}),
+                                                   encoding="utf-8")
+        self.trace((1, {"combined_score": 0.5, "valid": 1.0}), (2, {"combined_score": 0.8, "valid": 1.0}))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.watch.cmd_status(self.ws, argparse_ns(plateau=3, leap=0.1))
+        report = json.loads(printed.getvalue())
+        self.assertEqual(report["unreported_events"], ["leap"])
+        self.assertFalse((self.out / "leaps").exists())   # status must remain read-only
+
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed (it comes with openevolve)")
+        import os
+        custom = scaffold_config("정확도, claude 20%").replace("timeout: 300", "timeout: 450")
+        (self.ws / "config.yaml").write_text(custom, encoding="utf-8")
+        saved = os.environ.get("ANTHROPIC_API_KEY")
+        os.environ["ANTHROPIC_API_KEY"] = "placeholder-not-a-key"
+        try:
+            cfg = self.watch.build_run_config(self.ws, "claude", 0.3)
+        finally:
+            if saved is None:
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+            else:
+                os.environ["ANTHROPIC_API_KEY"] = saved
+        claude_entry = next(m for m in cfg["llm"]["models"] if m["name"] == "claude-sonnet-5-5")
+        self.assertEqual(claude_entry["timeout"], 450)
+        self.assertEqual(claude_entry["weight"], 0.3)
+
+        # Zero-weight local model does not raise ZeroDivisionError when adding a helper.
+        zero_cfg = yaml.safe_load(scaffold_config("정확도"))
+        zero_cfg["llm"]["models"][0]["weight"] = 0.0
+        (self.ws / "config.yaml").write_text(yaml.safe_dump(zero_cfg, sort_keys=False), encoding="utf-8")
+        cfg_zero = self.watch.build_run_config(self.ws, "agent", 0.25)
+        self.assertEqual(cfg_zero["llm"]["models"][0]["weight"], 0.75)
 
     def test_exit_reason(self):
         start = "INFO - Early stopping enabled: patience=4, threshold=0.001, metric=combined_score\n"
