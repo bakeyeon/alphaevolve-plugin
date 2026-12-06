@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Scaffolds an AlphaEvolve / OpenEvolve optimization workspace from ./templates.
 
-Creates initial_program.py, evaluator.py, config.yaml, evolve_local.py and
+Creates initial_program.py, evaluator.py, config.yaml, evolve_local.py (Mode A),
+evolve_watch.py (Mode B in the background, with progress, leap and plateau reports) and
 prompts/diff_user.txt (OpenEvolve's prompt with the diversification slots).
 Existing files are never overwritten.
 
@@ -31,7 +32,8 @@ from task_spec import LLM_DEFAULTS, validate_spec  # noqa: E402
 # Templates live next to this script, so it works no matter which directory you run it from.
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 # The files a workspace needs. Edit the copies in the workspace, not the templates.
-FILES = ("initial_program.py", "evaluator.py", "config.yaml", "evolve_local.py", "prompts/diff_user.txt")
+FILES = ("initial_program.py", "evaluator.py", "config.yaml", "evolve_local.py", "evolve_watch.py",
+         "prompts/diff_user.txt")
 
 
 def _set_knob(source: str, name: str, value) -> str:

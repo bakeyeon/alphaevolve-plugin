@@ -657,6 +657,134 @@ class DiversificationTests(unittest.TestCase):
             self.assertEqual(stats, {directive: {"tried": 1, "beat_parent": 0}})
 
 
+class WatchTests(unittest.TestCase):
+    """evolve_watch.py without OpenEvolve: the run's files are written by hand."""
+
+    def setUp(self):
+        self.watch = load_evaluator(SCRIPTS / "templates" / "evolve_watch.py", "evolve_watch_under_test")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+        self.out = self.ws / "openevolve_output"
+        self.out.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def trace(self, *children, partial=False):
+        lines = [json.dumps({"iteration": i, "child_id": f"c{i}", "child_code": f"# child {i}\n",
+                             "parent_metrics": {"combined_score": 0.5, "valid": 1.0},
+                             "child_metrics": metrics}) for i, metrics in children]
+        text = "\n".join(lines) + "\n" + ('{"iteration": 99, "child_' if partial else "")
+        with open(self.out / "evolution_trace.jsonl", "a", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_events(self):
+        state = {"run_id": "r1", "best": None, "last_report": 0.0}
+        self.trace((1, {"combined_score": 0.52, "valid": 1.0}),
+                   (2, {"combined_score": 0.9, "valid": 1.0, "cascade_stage": "quick"}),   # subset score: ignored
+                   (3, {"combined_score": 0.7, "valid": 1.0}), partial=True)
+        state, events, details = self.watch.scan(self.out, state, 0.1, 3, 1e9, 1.0)
+        self.assertEqual(events, ["leap"])
+        self.assertEqual((details["leap"]["from"], details["leap"]["to"]), (0.52, 0.7))
+        self.assertEqual(Path(details["leap"]["code_file"]).read_text(encoding="utf-8"), "# child 3\n")
+        self.assertEqual((state["children"], state["best"], state["since_improvement"]), (3, 0.7, 0))
+        # The half-written line is not consumed: it is read once it is complete.
+        self.assertLess(state["trace_offset"], (self.out / "evolution_trace.jsonl").stat().st_size)
+
+        with open(self.out / "evolution_trace.jsonl", "a", encoding="utf-8") as f:   # finish the partial line
+            f.write('id": "c99", "child_metrics": {"combined_score": 0.1, "valid": 1.0}}\n')
+        self.trace((4, {"combined_score": -1.0, "valid": 0.0}), (5, {"combined_score": 0.6, "valid": 1.0}))
+        queue = self.out / "manual_tasks_queue"
+        queue.mkdir()
+        (queue / "t1.json").write_text("{}", encoding="utf-8")
+        state, events, details = self.watch.scan(self.out, state, 0.1, 3, 1e9, 2.0)
+        self.assertEqual(events, ["question", "plateau"])
+        self.assertEqual(details["questions"][0]["id"], "t1")
+        self.assertEqual(state["since_improvement"], 3)
+        state, events, _ = self.watch.scan(self.out, state, 0.1, 3, 1e9, 3.0)
+        self.assertEqual(events, ["question"])   # a plateau is reported once; an open question every time
+
+        reply = self.ws / "reply.txt"
+        reply.write_text("<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n", encoding="utf-8")
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.watch.cmd_answer(self.ws, argparse_ns(task="t1", file=str(reply)))
+        self.assertEqual(json.loads(printed.getvalue()), {"answered": "t1", "remaining": []})
+        self.assertIn("SEARCH", json.loads((queue / "t1.answer.json").read_text(encoding="utf-8"))["answer"])
+        with self.assertRaises(SystemExit):
+            self.watch.cmd_answer(self.ws, argparse_ns(task="t1", file=str(reply)))   # answered once only
+        (self.out / "run_exit.json").write_text(json.dumps({"run_id": "r1", "reason": "maximum iterations reached"}),
+                                                encoding="utf-8")
+        state, events, details = self.watch.scan(self.out, state, 0.1, 3, 1e9, 4.0)
+        self.assertEqual((events, details["exit"]["reason"]), (["done"], "maximum iterations reached"))
+        _, events, _ = self.watch.scan(self.out, {**state, "last_report": 0.0}, 0.1, 3, 5.0, 10.0)
+        self.assertEqual(events, ["done"])
+        (self.out / "run_exit.json").unlink()
+        _, events, _ = self.watch.scan(self.out, {**state, "last_report": 0.0}, 0.1, 3, 5.0, 10.0)
+        self.assertEqual(events, ["progress"])   # nothing new for 10 s with a 5 s report interval
+
+    def test_a_run_that_ended_on_a_plateau(self):
+        # Seen in a real run: OpenEvolve's early stop ends the run in the same scan as the plateau.
+        import contextlib
+        import io
+        (self.out / "watch_state.json").write_text(json.dumps({"run_id": "r1", "best": None, "last_report": 0.0}),
+                                                   encoding="utf-8")
+        self.trace(*[(i, {"combined_score": 0.5, "valid": 1.0}) for i in range(1, 5)])
+        queue = self.out / "manual_tasks_queue"
+        queue.mkdir()
+        (queue / "left.json").write_text("{}", encoding="utf-8")   # asked just before the stop: nobody waits on it
+        (self.out / "run_exit.json").write_text(json.dumps({"run_id": "r1", "reason": "early stopping"}),
+                                                encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.watch.cmd_watch(self.ws, argparse_ns(plateau=3, max_wait=None, leap=0.1, report_every=1e9, poll=0))
+        report = json.loads(printed.getvalue())
+        self.assertEqual(report["events"], ["done", "plateau"])
+        self.assertNotIn("questions", report)
+        self.assertNotIn("watch again", report["next"])   # the run is over: nothing to stop or watch
+        self.assertNotIn("`stop`", report["next"])
+        self.assertIn("--resume --helper agent", report["next"])
+
+    def test_helpers_in_the_run_config(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not installed (it comes with openevolve)")
+        import os
+        (self.ws / "config.yaml").write_text(scaffold_config("정확도, claude 20%"), encoding="utf-8")
+        cfg = self.watch.build_run_config(self.ws, "agent", 0.5)
+        models = {m["name"]: m for m in cfg["llm"]["models"]}
+        self.assertEqual({k: (m["weight"], m["manual_mode"]) for k, m in models.items()},
+                         {"qwen2.5-coder:7b": (0.4, False), "claude-sonnet-5-5": (0.1, False), "agent": (0.5, True)})
+        self.assertTrue(cfg["llm"]["manual_mode"])
+        self.assertTrue(Path(cfg["prompt"]["template_dir"]).is_absolute())
+        self.assertTrue(cfg["evolution_trace"]["enabled"] and cfg["evolution_trace"]["include_failures"])
+        saved = os.environ.pop("ANTHROPIC_API_KEY", None)
+        try:
+            with self.assertRaises(SystemExit):   # the paid helper needs the user's key
+                self.watch.build_run_config(self.ws, "claude", 0.3)
+            os.environ["ANTHROPIC_API_KEY"] = "placeholder-not-a-key"
+            cfg = self.watch.build_run_config(self.ws, "claude", 0.3)
+        finally:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            if saved is not None:
+                os.environ["ANTHROPIC_API_KEY"] = saved
+        weights = {m["name"]: m["weight"] for m in cfg["llm"]["models"]}
+        self.assertEqual(weights, {"qwen2.5-coder:7b": 0.7, "claude-sonnet-5-5": 0.3})   # replaces the old entry
+        self.assertEqual(self.watch.build_run_config(self.ws, "none", 0.25)["llm"]["models"][0]["weight"], 0.8)
+
+    def test_scaffold_includes_the_watcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", tmp],
+                           check=True, capture_output=True)
+            self.assertTrue((Path(tmp) / "evolve_watch.py").exists())
+
+
+def argparse_ns(**kwargs):
+    import argparse
+    return argparse.Namespace(**kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()
 

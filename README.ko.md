@@ -26,6 +26,7 @@ Claude Code와 Antigravity에서 쓸 수 있습니다.
 2. **OpenEvolve CLI 연동 (Mode B)**
    - `pip install openevolve`와 바로 호환되는 `initial_program.py`, `evaluator.py`, `config.yaml`을 만듭니다.
    - **기본은 무료**입니다. LLM이 Ollama로 돌리는 로컬 모델(`qwen2.5-coder:7b`)이라 API 키도, 비용도 필요 없습니다. Claude는 옵션으로 섞을 수 있고(요청에 "클로드도 섞어서", "claude 30%"라고 쓰거나 `task_spec.json`의 `llm.claude`), 그 호출만 과금됩니다.
+   - **백그라운드 실행과 경과 보고**: `evolve_watch.py`가 OpenEvolve를 백그라운드로 띄우고, 진행 상황, 갑작스러운 도약(치팅인지 확인 필요), 정체가 생기면 에이전트를 깨웁니다. 정체됐을 때 도움을 부를지는 사용자가 정합니다. 에이전트 세션이 변이 일부를 직접 쓰거나(API 비용 없음), Claude가 씁니다(과금).
 3. **AlphaEvolve식 프롬프트 다양화 (Mode A, B 공통)**
    - 자식마다 지시문을 무작위로 뽑아 줍니다(다른 알고리즘 시도, 단순화, 상수만 조정, 아이디어 합치기, 경계 사례 고치기). 같은 부모가 매번 비슷한 수정만 받지 않고 여러 방향으로 밀립니다. Mode B는 "단계별로 생각하기"와 "짧게 답하기"도 번갈아 씁니다.
 4. **믿을 수 있는 평가기 템플릿**
@@ -294,6 +295,11 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 - `sample` (`cmd_sample`): 다음에 변형할 부모를 추천합니다. 최고 점수 후보들(exploit)과 크기가 다른 프로그램 최대 두 개(explore)를 함께 줘서 한 아이디어에 갇히지 않게 합니다. 부모마다 자식이 따를 `directive`(`DIRECTIVES`에서 뽑음, `config.yaml`과 같은 목록)가 붙습니다.
 - `evaluate` (`cmd_evaluate`): 새 후보를 `candidates/`에 복사해 채점하고, 부모와 변경 이유와 함께 기록하고, `delta_vs_parent`를 알려 줍니다(양수면 변경이 도움이 됨). 기준 프로그램보다 10배 넘게 빠른 유효한 자식에는 `flags`가 붙습니다(`_flags`, `FAST_FLAG_RATIO`). 점수를 믿기 전에 답을 캐시해 둔 건 아닌지 확인하세요. cascade가 켜져 있으면 자식을 먼저 1단계 부분집합으로 채점하고, 최고 점수의 `CASCADE_RATIO`(0.9)배 이상일 때만 전체 평가합니다(`_score_candidate`). 1단계에서 멈춘 자식은 최고 프로그램이 되지 않습니다. 결과마다 예산 대비 진행 상황 `progress`가 붙고, 예산을 다 썼거나 개선이 멈추면 `stop_suggested`가 붙습니다.
 - `status` (`cmd_status`): 최고 세대와 모든 세대의 한 줄 기록을 보여 줍니다(cascade 1단계에서 멈춘 세대는 `stage1_only`). 지시문별로 몇 번 시도했고 몇 번 부모를 이겼는지(`directive_stats`)도 보여 줍니다. 진화가 끝난 뒤 `--held-out` 옵션을 붙이면 `best_program.py`의 미공개 데이터 검증 지표(`held_out_metrics`)를 함께 출력합니다.
+
+**`evolve_watch.py`** (Mode B 백그라운드 실행)
+- `start`: `openevolve_output/run_config.yaml`(`config.yaml`에 evolution trace와 도우미 설정을 더한 것)을 만들고 OpenEvolve를 백그라운드로 실행합니다. `--resume`은 마지막 체크포인트에서 이어 가고, `--helper agent`는 호출의 `--helper-share`만큼을 OpenEvolve의 manual 모드로 에이전트에게, `--helper claude`는 Claude API로 보냅니다.
+- `watch`: 기다리다가 보고할 일이 생기면 JSON 하나를 내고 끝납니다. `progress`, `leap`(코드는 `leaps/`에 저장), `plateau`, `question`(에이전트의 답을 기다리는 호출), `done` 중 하나이며, 다음에 할 일(`next`)이 함께 나옵니다.
+- `answer --task ID --file reply.txt`, `status`, `stop`.
 
 **`evolve_local.py`** (보조 함수)
 - `load_evaluator(workspace)`: 작업 폴더에 있는 `evaluator.py`를 불러옵니다.

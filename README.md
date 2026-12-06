@@ -28,6 +28,9 @@ Works with Claude Code and Antigravity.
    - **Free by default**: the LLM is a local model served by Ollama (`qwen2.5-coder:7b`), so a run needs
      no API key and costs nothing. Claude can be mixed in as an option ("use Claude", "claude 30%" in
      the request, or `llm.claude` in `task_spec.json`); only those calls are billed.
+   - **Runs in the background and reports**: `evolve_watch.py` starts OpenEvolve and wakes the agent for
+     progress, a sudden leap (check it is not a cheat) or a plateau. At a plateau you decide whether to bring
+     in help: the agent session writes some of the mutations itself (no API cost), or Claude does (billed).
 3. **AlphaEvolve-style prompt diversification (Modes A and B)**
    - Each child gets a directive drawn at random (try a different algorithm, simplify, tune constants only,
      combine ideas, fix edge cases), so one parent is pushed in several directions instead of getting the
@@ -361,6 +364,15 @@ decides which one is best. The agent writes new programs; these scripts only jud
 - `status` (`cmd_status`): shows the best generation and a one-line history of all generations
   (`stage1_only` marks cascade stops), plus `directive_stats`: how often each directive was tried and
   beat its parent. Pass `--held-out` at the end of a run to include `held_out_metrics` for `best_program.py`.
+
+**`evolve_watch.py`** (Mode B in the background)
+- `start`: writes `openevolve_output/run_config.yaml` (`config.yaml` plus the evolution trace and any
+  helper) and launches OpenEvolve in the background. `--resume` continues from the latest checkpoint;
+  `--helper agent` sends `--helper-share` of the calls to the agent through OpenEvolve's manual mode,
+  `--helper claude` to the Claude API.
+- `watch`: waits and exits with one JSON report: `progress`, `leap` (code saved in `leaps/`), `plateau`,
+  `question` (a call waiting for the agent) or `done`, each with what to do `next`.
+- `answer --task ID --file reply.txt`, `status`, `stop`.
 
 **`evolve_local.py`** (helpers)
 - `load_evaluator(workspace)`: imports the workspace's own `evaluator.py`.
