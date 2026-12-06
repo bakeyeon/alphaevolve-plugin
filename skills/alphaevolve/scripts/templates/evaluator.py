@@ -254,7 +254,8 @@ def _harness_violation(code: str) -> str | None:
     if actual is None:
         return f"EVOLVE-BLOCK markers missing, repeated or out of order (need one {BLOCK_START} and one {BLOCK_END})"
     if actual != expected:
-        return "code outside the EVOLVE-BLOCK was changed; only the block may evolve"
+        return ("code outside the EVOLVE-BLOCK was changed; only the block may evolve. "
+                "Put new imports and helper functions inside the block")
     return None
 
 
@@ -425,9 +426,20 @@ def evaluate_stage1(program_path: str) -> dict[str, Any]:
     return _evaluate(program_path, held_out=False, quick=True)
 
 
-def evaluate_stage2(program_path: str) -> dict[str, Any]:
-    """Cascade stage 2: the full evaluation. Its metrics replace stage 1's."""
-    return evaluate(program_path)
+def evaluate_stage2(program_path: str):
+    """Cascade stage 2: the full evaluation. Its metrics replace stage 1's.
+
+    OpenEvolve keeps only numeric metrics when it merges the two stages, so the `insights` list
+    would never reach the LLM for a candidate that passed stage 1. When OpenEvolve is installed,
+    this returns an EvaluationResult that also carries the insights as an artifact, which
+    OpenEvolve puts into the next prompt. Without OpenEvolve it returns the plain dict."""
+    metrics = evaluate(program_path)
+    try:
+        from openevolve.evaluation_result import EvaluationResult
+    except ImportError:
+        return metrics
+    lines = [f"[{i['label']}] {i['text']}" for i in metrics.get("insights", [])]
+    return EvaluationResult(metrics=metrics, artifacts={"insights": "\n".join(lines)} if lines else {})
 
 
 def _evaluate(program_path: str, held_out: bool, quick: bool) -> dict[str, Any]:
