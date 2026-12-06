@@ -1,0 +1,24 @@
+# Current Program Information
+- Fitness: {fitness_score}
+- Feature coordinates: {feature_coords}
+- Focus areas: {improvement_areas}
+
+{artifacts}
+
+# Program Evolution History
+{evolution_history}
+
+# Current Program
+```{language}
+{current_program}
+```
+
+# Task for this round
+{directive}
+{reasoning}
+Programs with a similar fitness but different {feature_dimensions} are also worth keeping.
+
+# Answer format
+Reply with the complete new code of the evolve block in one ```{language} code block: start with
+the line "# EVOLVE-BLOCK-START", end with the line "# EVOLVE-BLOCK-END", and include everything
+in between, changed and unchanged. Code outside the block is kept as it is, so leave it out.

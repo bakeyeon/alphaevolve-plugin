@@ -603,10 +603,20 @@ class LLMBackendTests(unittest.TestCase):
             models = yaml.safe_load(config)["llm"]["models"]
             self.assertTrue(all(m["api_base"].startswith("http") for m in models))
 
+    def test_small_models_rewrite_the_block(self):
+        # qwen2.5-coder:1.5b wrote no applicable diff in 16 tries, but 6 of 8 full rewrites were valid.
+        scaffold = load_evaluator(SCRIPTS / "scaffold_evolve.py", "scaffold_small")
+        self.assertEqual([scaffold.is_small_model(n) for n in
+                          ("qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "llama3.2:1b", "qwen2.5-coder:7b",
+                           "deepseek-coder:6.7b", "qwen2.5-coder:latest", "gemma3:270m")],
+                         [True, True, True, False, False, False, False])
+        self.assertIn("\ndiff_based_evolution: false", scaffold_config("정확도, ollama qwen2.5-coder:1.5b"))
+        self.assertIn("\ndiff_based_evolution: true", scaffold_config("정확도"))
+        self.assertIn("\ndiff_based_evolution: true", scaffold_config("정확도, qwen2.5-coder:1.5b, 클로드 100%"))
+
 
 class DiversificationTests(unittest.TestCase):
     CONFIG = (SCRIPTS / "templates" / "config.yaml").read_text(encoding="utf-8")
-    TEMPLATE = (SCRIPTS / "templates" / "prompts" / "diff_user.txt").read_text(encoding="utf-8")
 
     def variations(self, key: str) -> list[str]:
         import re
@@ -623,12 +633,14 @@ class DiversificationTests(unittest.TestCase):
 
     def test_prompt_template_slots(self):
         import string
-        self.TEMPLATE.encode("ascii")   # OpenEvolve opens templates with the locale encoding
-        slots = {f for _, f, _, _ in string.Formatter().parse(self.TEMPLATE) if f}
-        # OpenEvolve 0.4.1 fills these; template_variations fill directive and reasoning first.
-        provided = {"metrics", "fitness_score", "feature_coords", "feature_dimensions", "improvement_areas",
-                    "evolution_history", "current_program", "language", "artifacts"}
-        self.assertEqual(slots - provided, {"directive", "reasoning"})
+        for name in ("diff_user.txt", "full_rewrite_user.txt"):
+            text = (SCRIPTS / "templates" / "prompts" / name).read_text(encoding="utf-8")
+            text.encode("ascii")   # OpenEvolve opens templates with the locale encoding
+            slots = {f for _, f, _, _ in string.Formatter().parse(text) if f}
+            # OpenEvolve 0.4.1 fills these; template_variations fill directive and reasoning first.
+            provided = {"metrics", "fitness_score", "feature_coords", "feature_dimensions", "improvement_areas",
+                        "evolution_history", "current_program", "language", "artifacts"}
+            self.assertEqual(slots - provided, {"directive", "reasoning"}, name)
         self.assertIn("\n  use_template_stochasticity: true\n", self.CONFIG)
         self.assertIn('  template_dir: "prompts"', self.CONFIG)
 
@@ -723,6 +735,38 @@ class WatchTests(unittest.TestCase):
         (self.out / "run_exit.json").unlink()
         _, events, _ = self.watch.scan(self.out, {**state, "last_report": 0.0}, 0.1, 3, 5.0, 10.0)
         self.assertEqual(events, ["progress"])   # nothing new for 10 s with a 5 s report interval
+
+    def test_failing_iterations(self):
+        # Seen with qwen2.5-coder:1.5b: most replies were unusable diffs. OpenEvolve's early stop skips
+        # failed iterations, so the run went on to max_iterations without a plateau.
+        def fail(*iterations, error="None of the 1 SEARCH block(s) matched the parent program"):
+            with open(self.out / "evolution_trace_failures.jsonl", "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps({"iteration": i, "error": error}) + "\n" for i in iterations))
+
+        state = {"run_id": "r1", "best": None, "last_report": 0.0}
+        fail(1, 2)
+        self.trace((3, {"combined_score": 0.5, "valid": 1.0}))   # a child ends the streak
+        fail(4, 5, 6, error="Unmatched SEARCH/REPLACE delimiter outside a diff block")
+        state, events, _ = self.watch.scan(self.out, state, 0.1, 4, 1e9, 1.0)
+        self.assertEqual((events, state["iteration"], state["failures"], state["fail_streak"]), ([], 6, 5, 3))
+        fail(7, 8)
+        state, events, details = self.watch.scan(self.out, state, 0.1, 4, 1e9, 2.0)
+        self.assertEqual(events, ["failing"])
+        self.assertEqual(details["failing"]["in_a_row"], 5)
+        self.assertEqual(state["iteration"], 8)
+        fail(9)
+        _, events, _ = self.watch.scan(self.out, state, 0.1, 4, 1e9, 3.0)
+        self.assertEqual(events, [])   # reported once
+
+    def test_exit_reason(self):
+        start = "INFO - Early stopping enabled: patience=4, threshold=0.001, metric=combined_score\n"
+        reason = self.watch._exit_reason
+        self.assertEqual(reason(start + "INFO - Evolution completed - Maximum iterations reached\n", 0, False),
+                         "maximum iterations reached")
+        self.assertTrue(reason(start + "INFO - Early stopping triggered at iteration 6\n", 0, False)
+                        .startswith("early stopping"))
+        self.assertEqual(reason(start, 1, False), "crashed")
+        self.assertEqual(reason(start, 1, True), "stopped on request")
 
     def test_a_run_that_ended_on_a_plateau(self):
         # Seen in a real run: OpenEvolve's early stop ends the run in the same scan as the plateau.

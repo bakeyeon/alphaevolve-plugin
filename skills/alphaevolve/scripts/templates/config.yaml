@@ -19,8 +19,10 @@
 #   - A 7B model on a laptop takes from a few seconds to a minute per call. Start with a short
 #     trial (for example --iterations 5). A bigger model (qwen2.5-coder:14b or :32b) makes better
 #     mutations if your machine can hold it; change the name in "llm" to match "ollama list".
-#   - Small models break the SEARCH/REPLACE format more often. Those children are simply dropped;
-#     the run goes on.
+#   - Small models (3B parameters or fewer) almost never write a SEARCH/REPLACE diff that applies:
+#     qwen2.5-coder:1.5b managed none in 16 tries. They do rewrite the evolve block as a whole, so
+#     diff_based_evolution below is false for them (the scaffold sets it from the model name).
+#     evolve_watch.py reports "failing" when iterations keep failing before evaluation.
 #   - Inside Claude Code, Mode A needs no local model and no API key: the agent writes the
 #     mutations and evolve_local.py scores them.
 #   - Keep this file ASCII only. OpenEvolve opens it without an encoding, so on Windows with a
@@ -33,13 +35,17 @@ log_level: INFO
 # Undo LLM edits outside the EVOLVE-BLOCK before evaluating (OpenEvolve 0.4+). evaluator.py also
 # rejects them (CHECK_OUTSIDE_BLOCK); this saves the evaluation and keeps the rest of the edit.
 enforce_evolve_blocks: true
+# true: the LLM answers with SEARCH/REPLACE diffs (prompts/diff_user.txt), the right choice for 7B and up.
+# false: it rewrites the whole evolve block (prompts/full_rewrite_user.txt), for small models.
+diff_based_evolution: true
 max_code_length: 8000     # same as MAX_CODE_CHARS in evaluator.py; longer children are dropped unevaluated
 
 prompt:
   # Prompt diversification, as in AlphaEvolve: every LLM call draws one "directive" and one
   # "reasoning" line at random from the lists below, so the same parent is pushed in different
   # directions (a new algorithm, a simplification, parameter tuning, think first or answer short).
-  # prompts/diff_user.txt holds the {directive} and {reasoning} slots they fill.
+  # prompts/diff_user.txt and prompts/full_rewrite_user.txt hold the {directive} and {reasoning}
+  # slots they fill.
   # Keep use_template_stochasticity true: with it off, the slots stay unfilled and every call fails.
   # Keep the lines ASCII and without curly braces. evolve_local.py (Mode A) has the same directives.
   template_dir: "prompts"

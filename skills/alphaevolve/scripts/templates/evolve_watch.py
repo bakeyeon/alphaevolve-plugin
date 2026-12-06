@@ -7,9 +7,12 @@ An agent cannot keep watching a run that takes hours, so the work is split:
             question  OpenEvolve asks the agent for a mutation (--helper agent): answer it, watch again
             leap      a child beat the best score by at least --leap: check it before trusting it
             plateau   no improvement in the last N children: ask the user whether to bring in help
+            failing   the last N iterations all failed before evaluation (e.g. a model too small to
+                      follow the answer format): ask the user the same
             progress  --report-every seconds passed: give the user a one-line progress report
             done      the run ended (max iterations, early stopping, stopped, crashed)
-  answer  reply to a question: --task ID --file reply.txt (SEARCH/REPLACE blocks, like an LLM's reply)
+  answer  reply to a question: --task ID --file reply.txt (in the prompt's answer format, like an LLM's
+          reply: SEARCH/REPLACE blocks, or the whole evolve block when diff_based_evolution is false)
   status  where the run stands, without waiting
   stop    end the run; `start --resume` continues it from the latest checkpoint
 
@@ -53,7 +56,8 @@ CLAUDE = {"name": "claude-sonnet-5-5", "api_base": "https://api.anthropic.com/v1
 
 NEXT = {
     "question": ("Read display_prompt in each task_file (the same prompt an LLM gets), write one reply with "
-                 "SEARCH/REPLACE blocks that follows its directive, save it to a file and run "
+                 "that follows its directive in the prompt's answer format (SEARCH/REPLACE blocks, or the "
+                 "whole evolve block in a code block), save it to a file and run "
                  "`answer --task ID --file reply.txt`. Write from the prompt only: never read evaluator.py's "
                  "data or the held-out split. Then run watch again. The run waits until you answer."),
     "leap": ("A big jump is more often a cheat than a better algorithm. Read the code in leaps/ and run "
@@ -62,6 +66,10 @@ NEXT = {
     "plateau": ("Tell the user the score has not improved, and ask: keep going as is, bring in help "
                 "(`stop`, then `start --resume --helper agent`: no API cost, you write some mutations; or "
                 "`--helper claude`: billed), or stop here. Do not decide for them. Run watch again meanwhile."),
+    "failing": ("Iterations keep failing before evaluation (see failing.recent_errors): the model is not giving "
+                "usable answers. Tell the user, and ask: keep going, use a larger local model (config.yaml, then "
+                "`stop` and `start --resume`), or bring in help (`--helper agent`: no API cost; `--helper claude`: "
+                "billed). Do not decide for them. Run watch again meanwhile."),
     "progress": "Give the user a one-line progress report, then run watch again.",
     "done": ("Report the result: openevolve_output/best/best_program.py. Check it with "
              "`python evaluator.py openevolve_output/best/best_program.py --held-out` before trusting it."),
@@ -73,6 +81,10 @@ NEXT_AFTER_DONE = {
     "plateau": ("The run ended without improving. Ask the user: stop here, or continue with help "
                 "(`start --resume --helper agent`: no API cost, you write some mutations; or "
                 "`--helper claude`: billed). Do not decide for them."),
+    "failing": ("Most iterations failed before evaluation (see failing.recent_errors): the model did not give "
+                "usable answers. Tell the user, and ask: stop here, use a larger local model (config.yaml, then "
+                "`start --resume`), or continue with help (`--helper agent`: no API cost; `--helper claude`: "
+                "billed). Do not decide for them."),
 }
 
 
@@ -236,6 +248,18 @@ def _best_so_far(trace: Path) -> float | None:
     return best
 
 
+def _exit_reason(log_text: str, returncode: int | None, stopped: bool) -> str:
+    if stopped:
+        return "stopped on request"
+    if returncode:
+        return "crashed"
+    if "Early stopping triggered" in log_text:   # every run logs "Early stopping enabled" at the start
+        return "early stopping: no improvement for early_stopping_patience iterations"
+    if "Maximum iterations reached" in log_text:
+        return "maximum iterations reached"
+    return "finished"
+
+
 def _supervise(ws: Path) -> None:
     """Runs OpenEvolve, ends it on a stop request, and writes run_exit.json with the reason."""
     out = ws / OUT
@@ -258,16 +282,7 @@ def _supervise(ws: Path) -> None:
                 break
             time.sleep(1)
     text = (out / "run.log").read_bytes()[state.get("log_offset", 0):].decode("utf-8", "replace")
-    if stopped:
-        reason = "stopped on request"
-    elif proc.returncode:
-        reason = "crashed"
-    elif "Early stopping" in text:
-        reason = "early stopping: no improvement for early_stopping_patience iterations"
-    elif "Maximum iterations reached" in text:
-        reason = "maximum iterations reached"
-    else:
-        reason = "finished"
+    reason = _exit_reason(text, proc.returncode, stopped)
     exit_info = {"run_id": state.get("run_id"), "returncode": proc.returncode, "reason": reason,
                  "ended_at": time.time(), "latest_checkpoint": str(_latest_checkpoint(out) or "")}
     if proc.returncode and not stopped:
@@ -324,9 +339,19 @@ def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float,
     records, state["trace_offset"] = _records(out / "evolution_trace.jsonl", state.get("trace_offset", 0))
     fails, state["failure_offset"] = _records(out / "evolution_trace_failures.jsonl", state.get("failure_offset", 0))
     state["failures"] = state.get("failures", 0) + len(fails)
-    for rec in records:
+    errors = {}
+    # Children and failures in iteration order, so a run of failures is counted correctly.
+    merged = sorted([(r.get("iteration") or 0, 1, r) for r in records] + [(f.get("iteration") or 0, 0, f) for f in fails],
+                    key=lambda item: (item[0], item[1]))
+    for iteration, is_child, rec in merged:
+        state["iteration"] = max(state.get("iteration") or 0, iteration)
+        if not is_child:
+            state["fail_streak"] = state.get("fail_streak", 0) + 1
+            error = str(rec.get("error", "unknown"))[:80]
+            errors[error] = errors.get(error, 0) + 1
+            continue
+        state["fail_streak"], state["failing_reported"] = 0, False
         state["children"] = state.get("children", 0) + 1
-        state["iteration"] = rec.get("iteration", state.get("iteration"))
         if state.get("best") is None:
             state["best"] = _score(rec.get("parent_metrics"))   # the first parent is the starting program
         score = _score(rec.get("child_metrics"))
@@ -354,6 +379,13 @@ def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float,
     if state.get("since_improvement", 0) >= plateau and not state.get("plateau_reported"):
         events.append("plateau")
         state["plateau_reported"] = True
+    # OpenEvolve's early stop skips failed iterations, so a model that never gives a usable
+    # answer runs to max_iterations without a plateau. Say so once.
+    if state.get("fail_streak", 0) >= plateau and not state.get("failing_reported"):
+        events.append("failing")
+        state["failing_reported"] = True
+        details["failing"] = {"in_a_row": state["fail_streak"], "recent_errors": errors,
+                              "log": str(out / "evolution_trace_failures.jsonl")}
     exit_info = _run_exit(out, state)
     if exit_info:
         events.append("done")
@@ -389,7 +421,7 @@ def cmd_watch(ws: Path, a: argparse.Namespace) -> None:
             new_state["last_report"] = now
             _write_json(out / "watch_state.json", new_state)
             # The most urgent event first: a finished run, then a question the run is waiting on.
-            order = ["done", "question", "leap", "plateau", "progress"]
+            order = ["done", "question", "failing", "leap", "plateau", "progress"]
             events.sort(key=order.index)
             if "done" in events:   # a finished run waits on no one
                 events = [e for e in events if e != "question"]
@@ -412,9 +444,9 @@ def cmd_answer(ws: Path, a: argparse.Namespace) -> None:
     if answer.exists():
         raise SystemExit(f"question {a.task} is already answered")
     text = Path(a.file).read_text(encoding="utf-8")
-    if "<<<<<<< SEARCH" not in text:
-        print("warning: the reply has no SEARCH/REPLACE block, so OpenEvolve will find no change in it",
-              file=sys.stderr)
+    if "<<<<<<< SEARCH" not in text and "EVOLVE-BLOCK-START" not in text:
+        print("warning: the reply has neither a SEARCH/REPLACE block nor the evolve block, so OpenEvolve "
+              "will find no change in it", file=sys.stderr)
     _write_json(answer, {"answer": text, "answered_by": "agent", "answered_at": time.time()})
     _print({"answered": a.task, "remaining": [q["id"] for q in _pending_questions(ws / OUT)]})
 

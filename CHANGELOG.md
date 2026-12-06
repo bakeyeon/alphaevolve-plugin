@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.1 (2026-12-06)
+
+From the first run with a real local model (Ollama, qwen2.5-coder:1.5b, CPU only, Windows).
+- Small models rewrite the evolve block instead of writing diffs. Given the same prompt, the 1.5B model
+  wrote no applicable SEARCH/REPLACE diff in 16 tries: it copied the prompt's example, broke the markers,
+  or returned the whole program. Asked for the whole evolve block instead, 6 of 8 replies were valid
+  programs. The scaffold now sets `diff_based_evolution: false` when the local model's tag says 3B or
+  less (`answer_mode` in its output), and the new `prompts/full_rewrite_user.txt` carries the same
+  directive slots as `diff_user.txt`. Valid is not better: no 1.5B rewrite beat the starting program.
+- evolve_watch:
+  - New `failing` event: the last `early_stopping_patience` iterations all failed before evaluation, with
+    the errors. OpenEvolve's early stop skips failed iterations, so such a run used up its budget
+    without a plateau report.
+  - `done` gave "early stopping" for a run that reached max_iterations, because every run logs "Early
+    stopping enabled" at the start. It now looks for "Early stopping triggered".
+  - The reported iteration counts failed iterations too.
+  - `answer` and the question guidance accept a whole evolve block as well as SEARCH/REPLACE blocks.
+- SKILL.md: model size and answer format, Ollama's slow first start without a GPU, `failing`.
+
 ## 1.7.0 (2026-12-06)
 
 Mode B runs in the background, reports to the agent, and lets the user bring in help at a plateau.

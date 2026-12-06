@@ -33,7 +33,15 @@ from task_spec import LLM_DEFAULTS, validate_spec  # noqa: E402
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 # The files a workspace needs. Edit the copies in the workspace, not the templates.
 FILES = ("initial_program.py", "evaluator.py", "config.yaml", "evolve_local.py", "evolve_watch.py",
-         "prompts/diff_user.txt")
+         "prompts/diff_user.txt", "prompts/full_rewrite_user.txt")
+# Up to this size (billions of parameters, read from tags like ":1.5b") a model rewrites the evolve
+# block instead of writing diffs: qwen2.5-coder:1.5b wrote no applicable diff in 16 tries.
+SMALL_MODEL_B = 3.0
+
+
+def is_small_model(name: str) -> bool:
+    m = re.search(r":(?:[a-z]*-)?(\d+(?:\.\d+)?)b\b", name.lower())
+    return bool(m) and float(m.group(1)) <= SMALL_MODEL_B
 
 
 def _set_knob(source: str, name: str, value) -> str:
@@ -94,6 +102,8 @@ def _llm_from_spec(source: str, llm: dict) -> str:
     """Writes the local model, and switches the Claude entry on only when llm.claude is true.
     Weights: local 1 - claude_weight, Claude claude_weight. A Claude weight of 1 drops the local model."""
     weight = llm["claude_weight"] if llm["claude"] else 0.0
+    if weight < 1 and is_small_model(llm["local_model"]):
+        source = _set_yaml(source, r"^(diff_based_evolution: )(\S+)", "false")
     local = _marked(source, "LOCAL")
     body = local.group(1)
     body = _set_yaml(body, r'^(    - name: )("[^"\n]*")', f'"{llm["local_model"]}"')
@@ -155,7 +165,10 @@ def scaffold(target_dir: Path, task_name: str, spec: dict | None = None, spec_pa
         if str(target_dir / "config.yaml") in skipped:
             result["warning_config"] = ("config.yaml already existed, so the spec's budget and LLM settings "
                                         "were not applied to it")
-        elif llm["claude"]:
+        else:
+            small = is_small_model(llm["local_model"]) and not (llm["claude"] and llm["claude_weight"] >= 1)
+            result["applied_from_spec"]["answer_mode"] = "full rewrite (small model)" if small else "diff"
+        if str(target_dir / "config.yaml") not in skipped and llm["claude"]:
             result["note_llm"] = (f"Mode B mixes in Claude ({llm['claude_model']}, weight {llm['claude_weight']}): "
                                   f"those calls are billed. Set ANTHROPIC_API_KEY before the run, or set "
                                   f"llm.claude to false and scaffold again for a free run.")
