@@ -59,7 +59,7 @@ prompt:
       - "Combine the strongest idea from the evolution history with the current program."
       - "Fix the edge cases the evaluator feedback mentions, such as empty or extreme inputs."
     reasoning:
-      - "Before the diff, reason step by step about why the current program loses points."
+      - "Before the code, reason step by step about why the current program loses points."
       - "Keep the explanation to one short sentence and put the effort into the code."
   # Tells the LLM the rules the evaluator enforces, so fewer children are rejected.
   # Describe your own task here when you adapt the template (in ASCII, see above).

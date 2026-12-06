@@ -40,8 +40,12 @@ SMALL_MODEL_B = 3.0
 
 
 def is_small_model(name: str) -> bool:
-    m = re.search(r":(?:[a-z]*-)?(\d+(?:\.\d+)?)b\b", name.lower())
-    return bool(m) and float(m.group(1)) <= SMALL_MODEL_B
+    """True for local model names tagged <= SMALL_MODEL_B (e.g. :1.5b, -3b, :270m)."""
+    m = re.search(r"[:_-](?:[a-z]*-)?(?:(\d+(?:\.\d+)?)b|(\d{2,4})m)\b", name.lower())
+    if not m:
+        return False
+    size_b = float(m.group(1)) if m.group(1) else float(m.group(2)) / 1000.0
+    return size_b <= SMALL_MODEL_B
 
 
 def _set_knob(source: str, name: str, value) -> str:

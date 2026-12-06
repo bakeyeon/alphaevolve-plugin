@@ -151,14 +151,17 @@ def build_run_config(ws: Path, helper: str, share: float) -> dict:
             models = [m for m in models if m is not claude]   # replaced by the helper entry below
         total = sum(float(m.get("weight", 1.0)) for m in models)
         for m in models:   # the configured models keep their ratio and share what the helper leaves
-            m["weight"] = round(float(m.get("weight", 1.0)) / total * (1 - share), 4)
+            if total > 0:
+                m["weight"] = round(float(m.get("weight", 1.0)) / total * (1 - share), 4)
+            else:
+                m["weight"] = round((1 - share) / len(models), 4)
             m.setdefault("manual_mode", False)
         if helper == "agent":
             # OpenEvolve writes these calls to manual_tasks_queue/ and waits for an answer file.
             llm["manual_mode"] = True
             models.append({"name": "agent", "manual_mode": True, "weight": share})
         else:
-            models.append({**CLAUDE, **({"name": claude["name"]} if claude else {}), "weight": share})
+            models.append({**CLAUDE, **(claude or {}), "weight": share})
     llm["models"] = models
     # run_config.yaml sits in openevolve_output/, and OpenEvolve resolves template_dir next to the
     # config file, so point it at the workspace's prompts/ explicitly.
@@ -208,7 +211,7 @@ def cmd_start(ws: Path, a: argparse.Namespace) -> None:
              "log_offset": (out / "run.log").stat().st_size if (out / "run.log").exists() else 0,
              # A resumed run starts from the best of the runs before it.
              "best": _best_so_far(trace) if checkpoint else None, "best_iteration": None, "children": 0, "failures": 0,
-             "since_improvement": 0, "plateau_reported": False, "last_report": time.time()}
+             "fail_errors": {}, "since_improvement": 0, "plateau_reported": False, "last_report": time.time()}
     _write_json(out / "watch_state.json", state)
     result = {"started": state["run_id"], "helper": a.helper, "helper_share": state["helper_share"],
               "resumed_from": state["checkpoint"], "run_config": str(run_config), "log": str(out / "run.log")}
@@ -332,14 +335,22 @@ def _plateau_limit(out: Path, override: int | None) -> int:
     return patience if isinstance(patience, int) and patience > 0 else PLATEAU
 
 
-def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float, now: float) -> tuple[dict, list[str], dict]:
+def scan(
+    out: Path,
+    state: dict,
+    leap: float,
+    plateau: int,
+    report_every: float,
+    now: float,
+    write_leaps: bool = True,
+) -> tuple[dict, list[str], dict]:
     """Reads what happened since the last report. Returns the new state, the events and their details."""
     state = dict(state)
     events, details = [], {}
     records, state["trace_offset"] = _records(out / "evolution_trace.jsonl", state.get("trace_offset", 0))
     fails, state["failure_offset"] = _records(out / "evolution_trace_failures.jsonl", state.get("failure_offset", 0))
     state["failures"] = state.get("failures", 0) + len(fails)
-    errors = {}
+    errors = dict(state.get("fail_errors") or {})
     # Children and failures in iteration order, so a run of failures is counted correctly.
     merged = sorted([(r.get("iteration") or 0, 1, r) for r in records] + [(f.get("iteration") or 0, 0, f) for f in fails],
                     key=lambda item: (item[0], item[1]))
@@ -351,6 +362,7 @@ def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float,
             errors[error] = errors.get(error, 0) + 1
             continue
         state["fail_streak"], state["failing_reported"] = 0, False
+        errors = {}
         state["children"] = state.get("children", 0) + 1
         if state.get("best") is None:
             state["best"] = _score(rec.get("parent_metrics"))   # the first parent is the starting program
@@ -358,18 +370,18 @@ def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float,
         if score is not None and (state["best"] is None or score > state["best"]):
             jump = score - state["best"] if state["best"] is not None else 0.0
             if jump >= leap and jump > details.get("leap", {}).get("jump", -1):
-                leaps = out / "leaps"
-                leaps.mkdir(exist_ok=True)
-                code_file = leaps / f"iter_{rec.get('iteration')}_{str(rec.get('child_id'))[:8]}.py"
-                if rec.get("child_code"):
+                code_file = out / "leaps" / f"iter_{rec.get('iteration')}_{str(rec.get('child_id'))[:8]}.py"
+                if write_leaps and rec.get("child_code"):
+                    code_file.parent.mkdir(exist_ok=True)
                     code_file.write_text(rec["child_code"], encoding="utf-8")
                 details["leap"] = {"iteration": rec.get("iteration"), "from": round(state["best"], 6),
                                    "to": round(score, 6), "jump": round(jump, 6),
-                                   "code_file": str(code_file) if rec.get("child_code") else None}
+                                   "code_file": str(code_file) if (write_leaps and rec.get("child_code")) else None}
             state["best"], state["best_iteration"] = score, rec.get("iteration")
             state["since_improvement"], state["plateau_reported"] = 0, False
         else:
             state["since_improvement"] = state.get("since_improvement", 0) + 1
+    state["fail_errors"] = errors
     if "leap" in details:
         events.append("leap")
     questions = _pending_questions(out)
@@ -384,7 +396,7 @@ def scan(out: Path, state: dict, leap: float, plateau: int, report_every: float,
     if state.get("fail_streak", 0) >= plateau and not state.get("failing_reported"):
         events.append("failing")
         state["failing_reported"] = True
-        details["failing"] = {"in_a_row": state["fail_streak"], "recent_errors": errors,
+        details["failing"] = {"in_a_row": state["fail_streak"], "recent_errors": dict(errors),
                               "log": str(out / "evolution_trace_failures.jsonl")}
     exit_info = _run_exit(out, state)
     if exit_info:
@@ -457,8 +469,8 @@ def cmd_status(ws: Path, a: argparse.Namespace) -> None:
     if not state:
         raise SystemExit("no run: use start first")
     plateau = _plateau_limit(out, a.plateau)
-    # Reads from the last report on without saving, so watch still reports these events.
-    new_state, events, details = scan(out, state, a.leap, plateau, float("inf"), time.time())
+    # Reads from the last report on without saving or writing leap files, so watch still reports these events.
+    new_state, events, details = scan(out, state, a.leap, plateau, float("inf"), time.time(), write_leaps=False)
     _print({"run": _summary(new_state, plateau), "running": _run_exit(out, state) is None,
             "unreported_events": events, **details})
 

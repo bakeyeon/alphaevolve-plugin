@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.2 (2026-12-06)
+
+- `evaluator.py`: `_run()` now launches child processes with `-B` and `PYTHONDONTWRITEBYTECODE=1` so
+  overwriting the same candidate path within one second with the same byte length cannot silently execute
+  a stale `.pyc` from `__pycache__`.
+- `config.yaml`: `prompt.template_variations.reasoning` says `"Before the code, ..."` instead of
+  `"Before the diff, ..."`, keeping the shared reasoning slot format-neutral for small models that use
+  `prompts/full_rewrite_user.txt` (`diff_based_evolution: false`).
+- `scaffold_evolve.py`: `is_small_model()` now also matches sub-1B `m`-tagged models (e.g. `gemma3:270m`,
+  `smollm2:135m`) and hyphen/underscore model names used by LM Studio/GGUF (e.g. `qwen2.5-coder-1.5b`,
+  `llama-3.2-3b-instruct`).
+- `evolve_watch.py`:
+  - `build_run_config()` guards against `total == 0` weights when rescaling models for a helper, and
+    preserves custom fields (`timeout`, `max_tokens`, etc.) on an existing Claude entry in `config.yaml`.
+  - `scan(..., write_leaps=False)` keeps `cmd_status()` strictly read-only without writing files to `leaps/`.
+  - `state["fail_errors"]` persists error counts across scans during a `fail_streak`, so an intervening
+    `progress` report no longer truncates `failing.recent_errors`.
+- Tests: 64 pass.
+
 ## 1.7.1 (2026-12-06)
 
 From the first run with a real local model (Ollama, qwen2.5-coder:1.5b, CPU only, Windows).
