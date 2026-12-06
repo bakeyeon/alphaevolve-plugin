@@ -58,6 +58,24 @@ def _valid(g: dict) -> bool:
     return bool(g["metrics"].get("valid", 1.0))
 
 
+# A valid child this many times faster than the baseline is flagged for a human look: a big jump in
+# speed is more often cached or precomputed answers than a better algorithm. A flag never changes a score.
+FAST_FLAG_RATIO = 0.1
+
+
+def _flags(archive: dict, metrics: dict) -> list[str]:
+    """Warnings about a newly scored child that the score alone would hide."""
+    flags = []
+    base = archive["generations"][0]["metrics"] if archive["generations"] else {}
+    child_ms, base_ms = metrics.get("runtime_ms"), base.get("runtime_ms")
+    if (metrics.get("valid", 1.0) and isinstance(child_ms, (int, float)) and isinstance(base_ms, (int, float))
+            and base_ms > 0 and child_ms < FAST_FLAG_RATIO * base_ms):
+        flags.append(f"suspiciously fast: {child_ms} ms vs baseline {base_ms} ms "
+                     f"({base_ms / max(child_ms, 1e-9):.0f}x). Check for cached or precomputed answers "
+                     f"before trusting this score.")
+    return flags
+
+
 def _entry(workspace: Path, gen_id: str, parent_id, path: Path, rationale: str, metrics: dict) -> dict:
     """One archive record. parent_id links generations into a family tree."""
     return {
@@ -139,6 +157,9 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
         shutil.copyfile(candidate, stored)
     metrics = load_evaluator(workspace).evaluate(str(stored))
     entry = _entry(workspace, gen_id, parent_id, stored, rationale, metrics)
+    flags = _flags(archive, metrics)
+    if flags:
+        entry["flags"] = flags
     archive["generations"].append(entry)
     parent = next((g for g in archive["generations"] if g["id"] == parent_id), None)
     _update_best(workspace, archive)
@@ -158,7 +179,8 @@ def cmd_status(workspace: Path, held_out: bool = False) -> None:
         print(json.dumps({"status": "uninitialized", "baseline_metrics": metrics}, indent=2))
         return
     best = next((g for g in archive["generations"] if g["id"] == archive.get("best_id")), None)
-    table = [{"id": g["id"], "parent": g["parent_id"], "score": _score(g), "rationale": g["rationale"]}
+    table = [{"id": g["id"], "parent": g["parent_id"], "score": _score(g), "rationale": g["rationale"],
+              **({"flags": g["flags"]} if g.get("flags") else {})}
              for g in archive["generations"]]
     result: dict = {"total_generations": len(table), "best_candidate": best, "history": table}
     if held_out and best is not None:

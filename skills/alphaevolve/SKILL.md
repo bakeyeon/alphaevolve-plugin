@@ -34,12 +34,22 @@ A good ladder before evolving:
        ...
    # EVOLVE-BLOCK-END
    ```
-2. **Evaluator (`evaluator.py`)**: `evaluate(program_path) -> dict` with a primary `combined_score` (higher is better) plus features such as `runtime_ms` and `complexity` for MAP-Elites.
+2. **Evaluator (`evaluator.py`)**: `evaluate(program_path) -> dict` with a primary `combined_score` (higher is better), features such as `runtime_ms` and `complexity` for MAP-Elites, and `insights` on the weakest slices.
 3. **Archive (`archive.json`)**: every candidate with its parent, rationale and metrics. `best_program.py` always holds the current best valid candidate.
 
 ## Evaluator rules (the template follows all of them; keep them when adapting)
 
-- **Judge correctness against a trusted reference** (exact solver or the L1 baseline). Invalid output scores 0.
+- **Judge correctness against a trusted reference** (exact solver or the L1 baseline). Invalid output gets `valid: 0` and `FAILURE_SCORE`, which must sit below every valid score; otherwise crashing becomes a strategy that evolution can learn.
+- **Keep Validation → Verification → Evaluation as separate stages.** `validate()` checks the output's shape (types, NaN/inf, no silent casting), `verify()` checks the problem's rules, and only then `score()` runs. A rejected candidate's metrics carry `stage` (`static`, `run`, `validation`, `determinism`, `verification`) so the next mutation knows what kind of failure to fix.
+- **Return `insights` next to the score.** `slice_report()` adds per-slice scores (`slice_<dimension>_<label>`) and up to five lines naming the weakest slices, built from the labels in `case_slices()`. Replace those labels for the user's problem (language, axis, input size). In `BLIND_MODE` insights are aggregates only and slices with fewer than `SLICE_MIN_COUNT` instances are hidden, so one number cannot stand for one participant.
+- **Give partial credit (`VERIFY_MODE = "partial"`, the default).** An answer that breaks a rule scores 0 on its instance and the rest still count, so a nearly-right program gets a gradient instead of nothing; `verification_pass_fraction` and an insight line say how many broke which rule. A broken answer can never beat a valid one. Use `"strict"` when any rule break must reject the program.
+- **Assume the candidate will cheat if cheating scores.** The template guards against cheats seen in practice, all on by default:
+  - `CHECK_OUTSIDE_BLOCK`: code outside the EVOLVE-BLOCK must match `initial_program.py` (line endings and blank lines ignored), so the harness around `solve()` cannot be rewritten.
+  - `BLOCK_INTROSPECTION`: rejects `sys`, `os`, `inspect`, `open`, `getattr`, `sys._getframe`, `__dict__`-style attributes and similar (`BANNED_MODULES`, `BANNED_NAMES`, `BANNED_ATTRS`), which can reach the evaluator or delete data files. Turn it off only if the task truly needs them.
+  - `CHECK_DETERMINISM`: repeats inside one run and a second run in a fresh process (another hash seed) must give the same answers. Stochastic candidates must seed their randomness.
+  - `evolve_local.py` flags a valid child more than 10x faster than the baseline (`flags` in the archive): check it for cached answers before trusting its score.
+  - Never let candidates read `evaluator.py` or the scoring data. In Mode A, write mutations from the parent code and its metrics only.
+- **Block forbidden libraries on the syntax tree (`FORBIDDEN_IMPORTS`), not by text search.** `"sklearn" in code` misses `__import__("sk" + "learn")`. The template parses the code and, while the list is set, also rejects dynamic imports. It is a static check, not a sandbox: for untrusted code, also run candidates in an environment without those packages.
 - **Use many seeded random instances plus edge cases**, not a few hard-coded ones. Otherwise evolution memorises answers.
 - **Hold back a separate verification split (`held_out=True`).** Keep a second seed or held-out data slice untouched during evolution, and check `best_program.py` on it only at the end (`status --held-out` or `evaluator.py best_program.py --held-out`).
 - **Prevent per-item memorisation (`MAX_CODE_CHARS`).** For rule-discovery tasks (e.g. linguistics, empirical formulas), reject programs that exceed a size cap or hard-code literal dataset items (`if word == ...`).
@@ -51,11 +61,33 @@ A good ladder before evolving:
 
 ## Workflow
 
+### Step 0: Turn the request into `task_spec.json`
+When the user describes the task in plain words ("data/gold.csv로 정확도+상관계수 높여줘, 암기금지, 순수파이썬, 홀드아웃 20%"), turn it into a spec before writing any evaluator code:
+```bash
+python "<path-to-this-skill>/scripts/task_spec.py" parse "<the user's words, verbatim>" -o ./task_spec.json
+```
+Pass the user's own words, not your paraphrase. The parser is deterministic keyword matching (Korean and English, no LLM call), and every field always holds a value (no `null`). Then review it with the user:
+1. **`auto_filled_defaults`**: fields the user never stated. They are guesses. Ask about the ones that change the result (the metric, the data file, weights); leave guard defaults unless the user cares.
+2. **`evidence`**: the words that set each stated value. Check that each match means what the parser assumed.
+3. **`review_notes`**: things the parser could not settle (no metric found, weights not stated, speed requested).
+Fix a field by editing the JSON with the user's answer, never with your own guess, then check it:
+```bash
+python "<path-to-this-skill>/scripts/task_spec.py" validate ./task_spec.json
+```
+Spec rules that the evaluator must follow:
+- `combined_score` is always higher-is-better and in [0, 1]: map each `objective.components[]` value with its `transform` (`identity`, `(x+1)/2` for correlations, `1-x` for error rates, `1/(1+x)` for unbounded errors), then take the weighted sum.
+- `objective.failure_score` (default -1.0) is below every valid score, so a crash can never tie with or beat a real answer.
+- `runtime_ms` stays a feature, never part of the score.
+- `guards.held_out_ratio` and `guards.group_split_key`: for a data file, hold back that share of rows for `--held-out`, keeping all rows that share the group key on the same side.
+- `vve_pipeline`: the template's `validate()` / `verify()` / `score()` stages already do this; `emit_slice_insights` sets `EMIT_INSIGHTS`, and `slice_keys` are the labels `case_slices()` should return for the user's data (for example `language`, so insights read `"language=ko: quality 0.47 ... (weakest)"`).
+
 ### Step 1: Scaffold
 ```bash
+python "<path-to-this-skill>/scripts/scaffold_evolve.py" --target-dir ./evolve_workspace --spec ./task_spec.json
+# or, without a spec:
 python "<path-to-this-skill>/scripts/scaffold_evolve.py" --target-dir ./evolve_workspace --task-name my_optimization
 ```
-The templates are a 0/1 knapsack example (`scripts/templates/`). Rewrite `initial_program.py`, `make_instances`, `reference_solve` and the scoring in `evaluator.py` for the user's problem. Existing files are never overwritten.
+The templates are a 0/1 knapsack example (`scripts/templates/`). Rewrite `initial_program.py`, `make_instances`, `reference_solve` and the scoring in `evaluator.py` for the user's problem. Existing files are never overwritten. With `--spec`, the spec is copied into the workspace and its guards are written into the new `evaluator.py` knobs (`SEED`, `HELD_OUT_SEED`, `TIMEOUT_S`, `MAX_CODE_CHARS`, `BLIND_MODE`, `FAILURE_SCORE`, `FORBIDDEN_IMPORTS`, `EMIT_INSIGHTS`, `VERIFY_MODE`, `CHECK_OUTSIDE_BLOCK`, `BLOCK_INTROSPECTION`, `CHECK_DETERMINISM`); the metrics, data loading, held-out split and insights still have to be written from the spec.
 
 ### Step 2: Verify the baseline
 ```bash
@@ -75,9 +107,9 @@ python ./evolve_workspace/evolve_local.py evaluate --workspace ./evolve_workspac
 python ./evolve_workspace/evolve_local.py status   --workspace ./evolve_workspace
 ```
 Each generation:
-1. `sample` returns top scorers (`exploit`) and a few diverse valid picks (`explore`). Read the parent code and its metrics.
+1. `sample` returns top scorers (`exploit`) and a few diverse valid picks (`explore`). Read the parent code and its metrics, especially `insights`: aim the next mutation at the weakest slice it names.
 2. Write one child that changes **one idea**: an algorithmic change, a mathematical insight, or a structural rewrite of the EVOLVE-BLOCK. Write the rationale before running it.
-3. `evaluate` it, read `delta_vs_parent` and any `error`, and use failures as feedback for the next mutation.
+3. `evaluate` it, read `delta_vs_parent`, `insights`, any `flags`, and for a rejected child its `stage` and `error`, and use them as feedback for the next mutation.
 4. If the agent supports subagents, generate several children from different parents in parallel, then evaluate them one by one.
 
 Stop when the score plateaus for several generations or hits the reference optimum. Then run `status --held-out` to verify that `best_program.py` generalises to the held-out split, present a generation table, and explain **why** the best program works. Flag improvements you cannot explain or that drop sharply on `held_out_metrics`: they may have overfitted the evolution instances.

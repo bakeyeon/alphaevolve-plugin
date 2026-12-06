@@ -217,11 +217,38 @@ AlphaEvolve 구조는 **코드를 짜는 AI**와 **데이터를 채점하는 로
 - *"내 최적화 문제를 위한 AlphaEvolve / OpenEvolve 평가기(evaluator)와 초기 프로그램을 구성해 줘"*
 - *"휴리스틱 점수를 극대화하도록 함수를 진화적으로 개선해 줘"*
 
+## 말로 설명하면 JSON으로: `task_spec.json`
+
+하고 싶은 걸 한국어나 영어 한 문장으로 쓰면 `task_spec.py`가 평가기를 만들 때 쓸 구조화된 명세로 바꿔 줍니다.
+
+```bash
+python skills/alphaevolve/scripts/task_spec.py parse \
+  "data/gold.csv로 정확도+상관계수 65:35 복합점수, 암기금지, 순수파이썬, 홀드아웃 20%" -o task_spec.json
+python skills/alphaevolve/scripts/task_spec.py validate task_spec.json
+python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_workspace --spec task_spec.json
+```
+
+- **파서에 AI가 없습니다.** 키워드로 맞추기 때문에 같은 문장은 항상 같은 JSON이 됩니다.
+- **`null`이 없습니다.** 모든 칸에 값이 들어갑니다. 말하지 않은 칸은 기본값으로 채우고 `auto_filled_defaults`에 적어 둡니다.
+  `evidence`는 어떤 단어가 각 값을 정했는지, `review_notes`는 아직 정해야 할 것을 보여 줍니다. 시작 전에 이 세 가지를 꼭 읽으세요.
+- **점수는 하나.** `combined_score`는 지표들의 가중합인데, 각 지표를 먼저 [0, 1]로 바꿉니다(상관계수는 `(x+1)/2`,
+  오류율은 `1-x`). 그래서 항상 "높을수록 좋음"입니다. 실행이 터진 프로그램은 `failure_score`(-1.0)를 받아서 어떤 진짜 답보다도 낮습니다.
+- `scaffold_evolve.py --spec`은 새 `evaluator.py`에 안전장치 값(시드, 시간 제한, 코드 길이 상한, `BLIND_MODE`, 실패 점수,
+  금지 import)을 적어 넣습니다. 지표 계산 코드 자체는 내 데이터에 맞게 직접(또는 에이전트가) 써야 합니다.
+
+알아듣는 표현 예: 지표(정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, 정밀도, 재현율, AUC, RMSE, MAE, 오류율),
+가중치(`정확도 0.65`, `65:35`, `7대3`, `가중치 0.6, 0.4`), `홀드아웃 20%`, `타임아웃 30초`, `코드 6500자 이내`, `시드 42`,
+`cognate_group 기준으로 분리`, `순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보`(`BLIND_MODE` 유지),
+`language별`(슬라이스 진단). 속도 표현(`빠르게`, `runtime`)은 점수에 넣지 않고 `runtime_ms`를 MAP-Elites 특성으로만 둡니다.
+시간 측정은 매번 흔들리기 때문입니다.
+
 ## 구조
 ```
 skills/alphaevolve/SKILL.md                     스킬 설명과 작업 절차
+skills/alphaevolve/scripts/task_spec.py         자연어 요청 -> task_spec.json, 그리고 검사
 skills/alphaevolve/scripts/scaffold_evolve.py   작업 폴더 생성 (기존 파일은 덮어쓰지 않음)
 skills/alphaevolve/scripts/templates/           initial_program.py, evaluator.py, config.yaml, evolve_local.py
+tests/test_task_spec.py                         python -m unittest discover -s tests
 ```
 
 ## 로컬 진화 코드 한눈에 보기
@@ -230,19 +257,32 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 `evaluator.py`는 프로그램 하나를 채점하고, `evolve_local.py`는 모든 시도의 기록을 남기며 어느 것이 최고인지 정합니다.
 새 프로그램은 에이전트가 쓰고, 이 스크립트들은 판정과 기록만 합니다.
 
+**`task_spec.py`**
+- `parse_prompt(prompt)`: 자연어 요청을 `null` 없는 명세로 바꾸고 `auto_filled_defaults`, `evidence`, `review_notes`를 붙입니다.
+- `validate_spec(spec)`: 명세의 문제를 모두 찾습니다(`null`, 잘못된 타입, 합이 1이 아닌 가중치, 0 이상인 실패 점수, 진화 시드와 같은 홀드아웃 시드).
+
 **`scaffold_evolve.py`**
-- `scaffold(target_dir, task_name)`: 템플릿 파일 네 개를 새 작업 폴더에 복사하고 `candidates/`를 만듭니다. 이미 있는 파일은 건너뛰어서 직접 고친 내용을 덮어쓰지 않습니다.
+- `scaffold(target_dir, task_name, spec)`: 템플릿 파일 네 개를 새 작업 폴더에 복사하고 `candidates/`를 만듭니다. 이미 있는 파일은 건너뛰어서 직접 고친 내용을 덮어쓰지 않습니다. `--spec`을 주면 `task_spec.json`도 복사하고, 명세의 안전장치 값을 새 `evaluator.py`와 `config.yaml`에 적어 넣습니다.
 
 **`evaluator.py`**
 - `make_instances(seed, n)`: 테스트 세트를 만듭니다. 시드를 고정한 무작위 문제 n개와 정해진 경계 사례입니다. 시드가 같으니 모든 후보가 같은 문제로 시험받습니다.
 - `reference_solve(items, capacity)`: 진짜 최적값을 주는 믿을 수 있는 느린 풀이(정확한 DP)입니다.
-- `evaluate(program_path, held_out=False)`: 코드 길이 상한(`MAX_CODE_CHARS`, 답 외우기 테이블 방지)을 먼저 확인하고, 후보를 별도 프로세스에서 시간 제한을 두고 실행하며, 규칙을 어긴 답이 하나라도 있으면 탈락시키고 지표를 돌려줍니다: `combined_score`, `valid`, `split`, `optimality_ratio`, `optimal_fraction`, `runtime_ms`, `complexity`. `held_out=True`(또는 CLI에서 `--held-out`)를 넘기면 진화 동안 쓰지 않은 `HELD_OUT_SEED` 데이터로 일반화 성능을 검증합니다.
-- `_fail(error)`: 탈락한 후보의 지표입니다(점수 0, `valid` 0, 탈락 이유).
+- `evaluate(program_path, held_out=False)`: 코드 길이 상한(`MAX_CODE_CHARS`, 답 외우기 테이블 방지)을 먼저 확인하고, 후보를 별도 프로세스에서 시간 제한을 두고 실행한 뒤, 아래 세 단계를 거쳐 지표를 돌려줍니다: `combined_score`, `valid`, `split`, `optimality_ratio`, `optimal_fraction`, `runtime_ms`, `complexity`, 슬라이스별 점수 `slice_*`, `insights`. `held_out=True`(또는 CLI에서 `--held-out`)를 넘기면 진화 동안 쓰지 않은 `HELD_OUT_SEED` 데이터로 일반화 성능을 검증합니다. 탈락한 후보에는 어느 단계에서 걸렸는지 `stage`(`static`, `run`, `validation`, `verification`)가 붙습니다.
+- `validate(cases, out)`: 1단계 검증(Validation). 출력 형식이 맞는지만 봅니다. 문제마다 답이 하나씩 있는지, 각 답이 정수 인덱스 리스트인지, NaN·inf가 없는지. 답을 억지로 변환하지 않으므로 `1.7`이나 `True`가 조용히 `1`로 바뀌지 않고 오류로 보고됩니다.
+- `verify(cases, answers)`: 2단계 확인(Verification). 문제의 규칙(인덱스 범위·중복, 용량 초과)을 지키는지 봅니다. 하나라도 어기면 탈락입니다.
+- `score(cases, answers)`: 3단계 평가(Evaluation). 두 단계를 통과한 답만 가치 / 최적값으로 채점합니다.
+- `case_slices(items, capacity)`와 `slice_report(...)`: 문제마다 라벨(여기서는 크기, 용량이 얼마나 빠듯한지)을 붙이고 라벨별 평균 품질을 보고합니다. 가장 약한 슬라이스를 짚는 `insights` 줄도 최대 다섯 개 붙습니다. 예: `size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal (weakest)`. 라벨은 내 문제에 맞게(언어, 축 등) 바꾸세요. `BLIND_MODE`에서는 `SLICE_MIN_COUNT`보다 작은 슬라이스를 숨겨서 숫자 하나가 참여자 한 명을 가리키지 않게 합니다.
+- 부분 점수(`VERIFY_MODE = "partial"`, 기본값): 규칙을 어긴 답은 그 문제에서만 0점이고 나머지는 그대로 채점합니다. 거의 맞는 프로그램도 "얼마나 가까운지" 신호를 받습니다. 몇 개가 어떤 규칙을 어겼는지는 `verification_pass_fraction`과 insight 줄로 나옵니다. `"strict"`로 두면 하나만 어겨도 탈락입니다.
+- 보상 해킹(reward hacking) 방어 (각각 설정값, 기본은 모두 켜짐):
+  - `_harness_violation(code)`: EVOLVE-BLOCK 바깥 코드가 `initial_program.py`와 같아야 합니다(`CHECK_OUTSIDE_BLOCK`, 줄바꿈·빈 줄 차이는 무시).
+  - `_static_violation(code)`: 문법 트리(AST)를 읽어 `FORBIDDEN_IMPORTS`, 동적 import(`__import__`, `importlib`, `exec`, `eval`)를 막고, `BLOCK_INTROSPECTION`이 켜져 있으면 평가기나 파일에 손댈 수 있는 모듈·이름(`sys._getframe`, `os`, `open`, `getattr`, `__dict__` 등)도 막습니다.
+  - `CHECK_DETERMINISM`: 한 번 실행 안의 반복끼리 답이 같아야 하고, 해시 시드를 바꾼 새 프로세스에서 한 번 더 돌려도 답이 같아야 합니다(`_run`이 각 실행을 맡음). 무작위를 쓰는 후보는 시드를 고정해야 합니다.
+- `_fail(error, stage)`: 탈락한 후보의 지표입니다(`FAILURE_SCORE`, `valid` 0, 걸린 단계, 탈락 이유).
 
 **`evolve_local.py`** (명령)
 - `init` (`cmd_init`): `initial_program.py`를 `gen_000`으로 채점하고 새 `archive.json`을 시작합니다.
 - `sample` (`cmd_sample`): 다음에 변형할 부모를 추천합니다. 최고 점수 후보들(exploit)과 크기가 다른 프로그램 최대 두 개(explore)를 함께 줘서 한 아이디어에 갇히지 않게 합니다.
-- `evaluate` (`cmd_evaluate`): 새 후보를 `candidates/`에 복사해 채점하고, 부모와 변경 이유와 함께 기록하고, `delta_vs_parent`를 알려 줍니다(양수면 변경이 도움이 됨).
+- `evaluate` (`cmd_evaluate`): 새 후보를 `candidates/`에 복사해 채점하고, 부모와 변경 이유와 함께 기록하고, `delta_vs_parent`를 알려 줍니다(양수면 변경이 도움이 됨). 기준 프로그램보다 10배 넘게 빠른 유효한 자식에는 `flags`가 붙습니다(`_flags`, `FAST_FLAG_RATIO`). 점수를 믿기 전에 답을 캐시해 둔 건 아닌지 확인하세요.
 - `status` (`cmd_status`): 최고 세대와 모든 세대의 한 줄 기록을 보여 줍니다. 진화가 끝난 뒤 `--held-out` 옵션을 붙이면 `best_program.py`의 미공개 데이터 검증 지표(`held_out_metrics`)를 함께 출력합니다.
 
 **`evolve_local.py`** (보조 함수)

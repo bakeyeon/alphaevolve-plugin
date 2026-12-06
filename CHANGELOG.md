@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.5.0 (2026-12-06)
+
+- New `scripts/task_spec.py`: turns a plain-language request (Korean or English) into a zero-null
+  `task_spec.json` by deterministic keyword matching, with `auto_filled_defaults`, `evidence` and
+  `review_notes` so inferred values are never mistaken for stated ones. `validate` checks a spec.
+- `scaffold_evolve.py --spec task_spec.json`: copies the spec into the workspace and writes its guards into
+  the new `evaluator.py` and `config.yaml`.
+- `evaluator.py`: new `FAILURE_SCORE` knob (template default stays 0.0; specs use -1.0) and
+  `FORBIDDEN_IMPORTS`, checked on the syntax tree, rejecting dynamic imports while set.
+- `evaluator.py`: split into Validation → Verification → Evaluation stages (`validate`, `verify`, `score`).
+  Rejected candidates report their `stage`. The runner no longer casts answers with `int()`, so floats,
+  bools, NaN and wrong container types are rejected by `validate` instead of passing silently.
+  **Note:** a candidate that returned a `set` or a generator used to pass; it now fails validation. Return a list or tuple.
+- `evaluator.py`: slice insights. `case_slices` labels each case, `slice_report` adds `slice_*` scores and
+  up to five `insights` lines naming the weakest slices; `EMIT_INSIGHTS` and `SLICE_MIN_COUNT` knobs, with small
+  slices hidden in `BLIND_MODE`. The knapsack baseline's `combined_score` is unchanged (0.986809).
+- `evaluator.py`: partial credit. `VERIFY_MODE = "partial"` (default) scores a rule-breaking answer 0 on its
+  instance instead of rejecting the candidate, and reports `verification_pass_fraction`; `"strict"` keeps the
+  old behaviour. **Note:** candidates that broke a rule on some instances used to score `FAILURE_SCORE`;
+  they now get a low positive score.
+- `evaluator.py`: reward-hacking guards, all on by default. `CHECK_OUTSIDE_BLOCK` (only the EVOLVE-BLOCK may
+  change), `BLOCK_INTROSPECTION` (`sys`, `os`, `open`, `getattr`, `sys._getframe`, `__dict__`... rejected on
+  the syntax tree), `CHECK_DETERMINISM` (repeats and a second fresh-process run must agree; rejected with
+  stage `determinism`). `_import_violation` is now `_static_violation`. **Note:** candidates that import
+  `os`/`sys` or use unseeded randomness are now rejected; set the knob to False if your task needs that.
+- `evolve_local.py`: flags a valid child more than 10x faster than the baseline (`flags`, `FAST_FLAG_RATIO`).
+- `task_spec.py`: new guards `verification_mode`, `check_outside_block`, `block_introspection`,
+  `check_determinism` (parsed from words such as `엄격하게 채점`, `getattr 허용`, `결정론 체크 꺼줘`), a note when
+  randomness is mentioned, and `scaffold_evolve.py --spec` writes them into the evaluator.
+- `SKILL.md`: Step 0 (request → spec → review), plus evaluator rules for failure scores and import checks.
+- README (English and Korean): "Describe the task in plain words" section.
+- Adds `tests/test_task_spec.py` (`python -m unittest discover -s tests`).
+
 ## 1.4.2 (2026-11-20)
 
 - README: adds a beta notice at the top (English and Korean).
