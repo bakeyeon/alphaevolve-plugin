@@ -187,8 +187,10 @@ class ScaffoldTests(unittest.TestCase):
             config = (ws / "config.yaml").read_text(encoding="utf-8")
             # 2 runs (determinism check) x 45 s + 10 s margin.
             for line in ("\n  timeout: 100 ", "\nmax_iterations: 30 ", "\nearly_stopping_patience: 6 ",
-                         "\n  parallel_evaluations: 2 ", "\n  cascade_evaluation: false\n"):
+                         "\n  parallel_evaluations: 2 ", "\n  cascade_evaluation: false\n",
+                         "\nmax_code_length: 5000 ", "\nenforce_evolve_blocks: true\n"):
                 self.assertIn(line, config)
+            config.encode("ascii")   # OpenEvolve reads config.yaml with the locale encoding
             self.assertTrue((ws / "task_spec.json").exists())
             # The patched evaluator still scores the baseline.
             out = subprocess.run([sys.executable, str(ws / "evaluator.py"), str(ws / "initial_program.py")],
@@ -323,6 +325,7 @@ class RewardHackTests(unittest.TestCase):
         result = self.run_code(candidate(solve_block("    return []\n"), before_block="HACKED = True\n"))
         self.assertEqual(result["stage"], "static")
         self.assertIn("outside the EVOLVE-BLOCK", result["error"])
+        self.assertIn("inside the block", result["error"])   # tells the LLM what to do instead
         result = self.run_code("def solve(items, capacity):\n    return []\n")   # markers gone
         self.assertIn("markers missing", result["error"])
         self.ev.CHECK_OUTSIDE_BLOCK = False
@@ -445,10 +448,40 @@ class CascadeTests(unittest.TestCase):
         ev = load_evaluator(SCRIPTS / "templates" / "evaluator.py", "ev_cascade")
         program = str(SCRIPTS / "templates" / "initial_program.py")
         quick, full = ev.evaluate_stage1(program), ev.evaluate_stage2(program)
+        # With OpenEvolve installed, stage 2 returns an EvaluationResult carrying the insights as an
+        # artifact (OpenEvolve drops non-numeric metrics when it merges stages); without it, a dict.
+        if not isinstance(full, dict):
+            self.assertIn("[weakest slice]", full.artifacts["insights"])
+            full = full.metrics
         self.assertEqual((quick["cascade_stage"], full["cascade_stage"]), ("quick", "full"))
         self.assertEqual(full["combined_score"], 0.986809)
         self.assertTrue(any(i["label"] == "cascade" for i in quick["insights"]))
         self.assertFalse(any(i["label"] == "cascade" for i in full["insights"]))
+
+    def test_stage2_carries_insights_as_an_artifact(self):
+        # A stand-in for openevolve.evaluation_result, so this runs without OpenEvolve installed.
+        import types
+        fake_pkg, fake_mod = types.ModuleType("openevolve"), types.ModuleType("openevolve.evaluation_result")
+
+        class EvaluationResult:
+            def __init__(self, metrics, artifacts):
+                self.metrics, self.artifacts = metrics, artifacts
+
+        fake_mod.EvaluationResult = EvaluationResult
+        saved = {k: sys.modules.get(k) for k in ("openevolve", "openevolve.evaluation_result")}
+        sys.modules.update({"openevolve": fake_pkg, "openevolve.evaluation_result": fake_mod})
+        try:
+            ev = load_evaluator(SCRIPTS / "templates" / "evaluator.py", "ev_stage2")
+            result = ev.evaluate_stage2(str(SCRIPTS / "templates" / "initial_program.py"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertIsInstance(result, EvaluationResult)
+        self.assertEqual(result.metrics["combined_score"], 0.986809)
+        self.assertTrue(result.artifacts["insights"].startswith("[weakest slice] size=small"))
 
     def test_mode_a_loop_gates_budgets_and_stops(self):
         with tempfile.TemporaryDirectory() as tmp:

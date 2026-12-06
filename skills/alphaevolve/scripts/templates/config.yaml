@@ -16,10 +16,29 @@
 #     mutations and evolve_local.py scores them. Try Mode A first when you are learning.
 #   - The settings marked "Claude" below were checked against OpenEvolve's source and the
 #     Claude docs, but not yet in a real run. If a call fails, compare them with your installed version.
+#   - Keep this file ASCII only. OpenEvolve opens it without an encoding, so on Windows with a
+#     Korean (or other non-English) locale one non-ASCII character makes loading fail.
 max_iterations: 50        # number of mutate-and-evaluate rounds: the hard budget
 early_stopping_patience: null  # stop after this many iterations without improvement; null = never
 checkpoint_interval: 10   # save the population every N iterations, so a run can resume
 log_level: INFO
+# Undo LLM edits outside the EVOLVE-BLOCK before evaluating (OpenEvolve 0.4+). evaluator.py also
+# rejects them (CHECK_OUTSIDE_BLOCK); this saves the evaluation and keeps the rest of the edit.
+enforce_evolve_blocks: true
+max_code_length: 8000     # same as MAX_CODE_CHARS in evaluator.py; longer children are dropped unevaluated
+
+prompt:
+  # Tells the LLM the rules the evaluator enforces, so fewer children are rejected.
+  # Describe your own task here when you adapt the template (in ASCII, see above).
+  system_message: |
+    You improve a Python program by editing only the code between the EVOLVE-BLOCK-START and
+    EVOLVE-BLOCK-END markers. Code outside the block is fixed: put any new import or helper
+    function inside the block. Keep the signature solve(items, capacity) -> list[int], where items
+    is a list of (value, weight) pairs and the result lists each chosen index at most once with
+    total weight <= capacity. The program must be deterministic (seed any randomness), use only the
+    Python standard library, and must not use sys, os, open, getattr, exec, eval or file access.
+    The score is the mean of value / optimum over many instances; read the insights to see which
+    kinds of instances are weakest and aim the next change at them.
 
 llm:
   # OpenEvolve talks to any OpenAI-compatible endpoint, so no OpenAI account is needed.

@@ -127,7 +127,14 @@ pip install openevolve
 python -m openevolve.cli ./evolve_workspace/initial_program.py ./evolve_workspace/evaluator.py \
     --config ./evolve_workspace/config.yaml
 ```
-The number of iterations comes from `max_iterations` in `config.yaml` (set from `budget.max_generations` when scaffolded with `--spec`). `--iterations N` overrides it; use it only for a short trial run. OpenEvolve calls `evaluate_stage1` / `evaluate_stage2` when `cascade_evaluation` is true and runs `parallel_evaluations` candidates at once. Mode B was checked against OpenEvolve's source, not yet in a real run with these settings.
+The number of iterations comes from `max_iterations` in `config.yaml` (set from `budget.max_generations` when scaffolded with `--spec`). `--iterations N` overrides it; use it only for a short trial run. OpenEvolve calls `evaluate_stage1` / `evaluate_stage2` when `cascade_evaluation` is true and runs `parallel_evaluations` candidates at once.
+
+Before a Mode B run, adapt `config.yaml` too:
+- `prompt.system_message` is the only task description the LLM gets. Rewrite it for the user's problem: the signature to keep, the rules `verify()` enforces, that randomness must be seeded, and that imports and helpers go inside the EVOLVE-BLOCK. Keep the whole file ASCII: OpenEvolve reads it with the locale encoding, so one Korean character breaks loading on Korean Windows.
+- `enforce_evolve_blocks: true` undoes LLM edits outside the EVOLVE-BLOCK before evaluation (OpenEvolve 0.4+); `CHECK_OUTSIDE_BLOCK` stays as the second check.
+- OpenEvolve keeps only numeric metrics when it merges cascade stages, so `evaluate_stage2` also returns the insights as an artifact (`EvaluationResult`), which the next prompt shows under "Last Execution Output". Keep that if you rewrite `evaluate_stage2`.
+
+Checked with OpenEvolve 0.4.1 without LLM calls (config loading, cascade, artifacts in the prompt); a full run with a real API key has not been done yet.
 
 Needs an API key for an OpenAI-compatible endpoint. The template uses the Claude API: `config.yaml` reads `ANTHROPIC_API_KEY` through `api_key: "${ANTHROPIC_API_KEY}"`. To use another provider, change `api_base`, the model names and that variable together. Ask the user to set the key in their environment; never write keys into files. Option names in `config.yaml` can differ between OpenEvolve versions, so check them against the installed version.
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.1 (2026-12-06)
+
+Fixes found by driving OpenEvolve 0.4.1's own evaluator and prompt builder (no LLM calls).
+- `evaluator.py`: `evaluate_stage2` returns an `EvaluationResult` with the insights as an artifact when
+  OpenEvolve is installed. OpenEvolve drops non-numeric metrics when it merges cascade stages, so before this,
+  `insights` never reached the prompt for any candidate that passed stage 1. Without OpenEvolve it still
+  returns a dict.
+- `evaluator.py`: the `CHECK_OUTSIDE_BLOCK` error now says to put imports and helpers inside the block.
+- `config.yaml`: `enforce_evolve_blocks: true` (OpenEvolve undoes edits outside the EVOLVE-BLOCK, such as an
+  import added at the top, instead of the child being rejected), `max_code_length` (set from the spec's
+  `max_code_chars` by `scaffold_evolve.py --spec`), and a `prompt.system_message` stating the evaluator's
+  rules. Notes that the file must stay ASCII: OpenEvolve opens it without an encoding.
+- `SKILL.md`: what to adapt in `config.yaml` before a Mode B run.
+
 ## 1.5.0 (2026-12-06)
 
 - New `scripts/task_spec.py`: turns a plain-language request (Korean or English) into a zero-null

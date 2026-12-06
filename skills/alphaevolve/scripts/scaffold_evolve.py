@@ -8,8 +8,8 @@ With --spec task_spec.json (made by task_spec.py), the spec is copied into the w
 and its guard values are written into the new evaluator.py knobs (SEED, HELD_OUT_SEED,
 TIMEOUT_S, MAX_CODE_CHARS, BLIND_MODE, FAILURE_SCORE, FORBIDDEN_IMPORTS, EMIT_INSIGHTS,
 VERIFY_MODE, CHECK_OUTSIDE_BLOCK, BLOCK_INTROSPECTION, CHECK_DETERMINISM, CASCADE) and into
-config.yaml (evaluator timeout, max_iterations, early_stopping_patience, parallel_evaluations,
-cascade_evaluation). evolve_local.py reads the spec's budget from the workspace copy. Metrics, data loading and slice labels still have to be written
+config.yaml (evaluator timeout, max_iterations, max_code_length, early_stopping_patience,
+parallel_evaluations, cascade_evaluation). evolve_local.py reads the spec's budget from the workspace copy. Metrics, data loading and slice labels still have to be written
 by hand (or by the agent) from the spec: the template is a knapsack example.
 """
 
@@ -66,6 +66,7 @@ def _config_from_spec(spec: dict) -> str:
     outer = max(60, math.ceil(runs * g["timeout_seconds"]) + 10)
     source = _set_yaml(source, r"^(evaluator:\n  timeout: )(\d+)", str(outer))
     source = _set_yaml(source, r"^(max_iterations: )(\d+)", str(budget["max_generations"]))
+    source = _set_yaml(source, r"^(max_code_length: )(\d+)", str(g["max_code_chars"]))
     source = _set_yaml(source, r"^(early_stopping_patience: )(\S+)", str(budget["plateau_generations"]))
     source = _set_yaml(source, r"^(  parallel_evaluations: )(\d+)", str(budget["concurrency"]))
     source = _set_yaml(source, r"^(  cascade_evaluation: )(\S+)", "true" if budget["cascade"] else "false")
