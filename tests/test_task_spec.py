@@ -458,8 +458,9 @@ class CascadeTests(unittest.TestCase):
         self.assertTrue(any(i["label"] == "cascade" for i in quick["insights"]))
         self.assertFalse(any(i["label"] == "cascade" for i in full["insights"]))
 
-    def test_stage2_carries_insights_as_an_artifact(self):
+    def test_openevolve_gets_insights_as_an_artifact(self):
         # A stand-in for openevolve.evaluation_result, so this runs without OpenEvolve installed.
+        # It is in sys.modules only during the calls, as when OpenEvolve is the caller.
         import types
         fake_pkg, fake_mod = types.ModuleType("openevolve"), types.ModuleType("openevolve.evaluation_result")
 
@@ -470,18 +471,27 @@ class CascadeTests(unittest.TestCase):
         fake_mod.EvaluationResult = EvaluationResult
         saved = {k: sys.modules.get(k) for k in ("openevolve", "openevolve.evaluation_result")}
         sys.modules.update({"openevolve": fake_pkg, "openevolve.evaluation_result": fake_mod})
-        try:
-            ev = load_evaluator(SCRIPTS / "templates" / "evaluator.py", "ev_stage2")
-            result = ev.evaluate_stage2(str(SCRIPTS / "templates" / "initial_program.py"))
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-        self.assertIsInstance(result, EvaluationResult)
-        self.assertEqual(result.metrics["combined_score"], 0.986809)
-        self.assertTrue(result.artifacts["insights"].startswith("[weakest slice] size=small"))
+        ev = load_evaluator(SCRIPTS / "templates" / "evaluator.py", "ev_stage2")
+        program = str(SCRIPTS / "templates" / "initial_program.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.py"
+            bad.write_text(candidate(solve_block("    import os\n    return []\n")), encoding="utf-8")
+            try:
+                full, quick, failed = ev.evaluate_stage2(program), ev.evaluate_stage1(program), ev.evaluate(str(bad))
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = v
+            self.assertIsInstance(ev.evaluate(str(bad)), dict)   # not the caller any more: a plain dict
+        self.assertIsInstance(full, EvaluationResult)
+        self.assertEqual(full.metrics["combined_score"], 0.986809)
+        self.assertTrue(full.artifacts["insights"].startswith("[weakest slice] size=small"))
+        self.assertIn("[cascade] quick stage only", quick.artifacts["insights"])
+        # A failure says why in the artifact, and carries the features OpenEvolve's grid needs.
+        self.assertEqual(failed.artifacts["insights"], "[static failure] forbidden import 'os' at line 9")
+        self.assertEqual((failed.metrics["runtime_ms"], failed.metrics["complexity"] > 0), (0.0, True))
 
     def test_mode_a_loop_gates_budgets_and_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
