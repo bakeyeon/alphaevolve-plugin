@@ -30,16 +30,34 @@ Workspace files:
   archive.json         every generation with its parent, rationale and metrics
   candidates/gen_*.py  a frozen copy of each evaluated program
   best_program.py      copy of the highest scoring valid candidate
+
+Multi-track mode: pass `--track <name>` (e.g. `--track compact` or `--track ablation`) to keep
+isolated `archive_<name>.json`, `best_program_<name>.py`, and `candidates_<name>/` in the same
+workspace without overwriting the default run.
 """
 
 import argparse
 import importlib.util
 import json
 import random
+import re
 import shutil
 import sys
 import time
 from pathlib import Path
+
+
+def _track_paths(workspace: Path, track: str = "") -> tuple[Path, Path, Path]:
+    """Returns `(archive_path, best_path, candidates_dir)` for the default run or a named track."""
+    if not track:
+        return workspace / "archive.json", workspace / "best_program.py", workspace / "candidates"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", track):
+        raise SystemExit(f"invalid --track name {track!r}: use letters, digits, '-' or '_' only")
+    return (
+        workspace / f"archive_{track}.json",
+        workspace / f"best_program_{track}.py",
+        workspace / f"candidates_{track}",
+    )
 
 
 def load_evaluator(workspace: Path):
@@ -50,15 +68,18 @@ def load_evaluator(workspace: Path):
     return mod
 
 
-def load_archive(workspace: Path) -> dict:
-    path = workspace / "archive.json"
+def load_archive(workspace: Path, track: str = "") -> dict:
+    path, _, _ = _track_paths(workspace, track)
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     return {"generations": []}
 
 
-def save_archive(workspace: Path, data: dict) -> None:
-    (workspace / "archive.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+def save_archive(workspace: Path, data: dict, track: str = "") -> None:
+    path, _, _ = _track_paths(workspace, track)
+    if track:
+        data["track"] = track
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def _score(g: dict) -> float:
@@ -171,33 +192,34 @@ def _entry(workspace: Path, gen_id: str, parent_id, path: Path, rationale: str, 
     }
 
 
-def _update_best(workspace: Path, archive: dict) -> None:
+def _update_best(workspace: Path, archive: dict, track: str = "") -> None:
     """Points best_id at the top valid, fully scored generation and copies it to best_program.py."""
+    _, best_path, _ = _track_paths(workspace, track)
     valid = [g for g in archive["generations"] if _valid(g) and _fully_scored(g)]
     if valid:
         # Ties on score go to the earlier (usually simpler) program.
         # max() keeps the first maximum it sees, and generations are stored in order.
         best = max(valid, key=_score)
         archive["best_id"] = best["id"]
-        shutil.copyfile(workspace / best["path"], workspace / "best_program.py")
+        shutil.copyfile(workspace / best["path"], best_path)
 
 
-def cmd_init(workspace: Path) -> None:
+def cmd_init(workspace: Path, track: str = "") -> None:
     """Starts a fresh archive with initial_program.py as gen_000. Overwrites any old archive."""
-    candidates = workspace / "candidates"
+    _, _, candidates = _track_paths(workspace, track)
     candidates.mkdir(parents=True, exist_ok=True)
     gen0 = candidates / "gen_000.py"
     shutil.copyfile(workspace / "initial_program.py", gen0)
     metrics = load_evaluator(workspace).evaluate(str(gen0))
     archive = {"generations": [_entry(workspace, "gen_000", None, gen0, "Initial baseline program", metrics)]}
-    _update_best(workspace, archive)
-    save_archive(workspace, archive)
+    _update_best(workspace, archive, track=track)
+    save_archive(workspace, archive, track=track)
     print(json.dumps(archive["generations"][0], indent=2, ensure_ascii=False))
 
 
-def cmd_sample(workspace: Path, k: int, seed: int | None) -> None:
+def cmd_sample(workspace: Path, k: int, seed: int | None, track: str = "") -> None:
     """Exploit (top-k by score) + explore (random valid picks from other complexity buckets)."""
-    gens = [g for g in load_archive(workspace)["generations"] if _valid(g)]
+    gens = [g for g in load_archive(workspace, track=track)["generations"] if _valid(g)]
     if not gens:
         raise SystemExit("archive is empty or has no valid candidates; run init first")
 
@@ -226,9 +248,10 @@ def cmd_sample(workspace: Path, k: int, seed: int | None) -> None:
                      indent=2, ensure_ascii=False))
 
 
-def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: str, directive: str = "") -> None:
+def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: str, directive: str = "",
+                 track: str = "") -> None:
     """Scores one candidate, stores it as the next generation and reports the change vs its parent."""
-    archive = load_archive(workspace)
+    archive = load_archive(workspace, track=track)
     if not archive["generations"]:
         raise SystemExit("run init first")
     # task_spec.json's budget is a hard limit: stop before spending more than the user agreed to.
@@ -237,8 +260,9 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
         raise SystemExit(f"budget reached: {limit} children already evaluated (task_spec.json budget.max_generations). "
                          f"Run status --held-out and report, or raise the budget with the user's consent.")
     # Generation ids are sequential: gen_000, gen_001, ...
+    _, _, candidates_dir = _track_paths(workspace, track)
     gen_id = f"gen_{len(archive['generations']):03d}"
-    stored = workspace / "candidates" / f"{gen_id}.py"
+    stored = candidates_dir / f"{gen_id}.py"
     stored.parent.mkdir(parents=True, exist_ok=True)
     # Copy first, then evaluate the copy. Later edits to the original file
     # cannot change what was scored.
@@ -255,8 +279,8 @@ def cmd_evaluate(workspace: Path, candidate: Path, parent_id: str, rationale: st
         entry["flags"] = flags
     archive["generations"].append(entry)
     parent = next((g for g in archive["generations"] if g["id"] == parent_id), None)
-    _update_best(workspace, archive)
-    save_archive(workspace, archive)
+    _update_best(workspace, archive, track=track)
+    save_archive(workspace, archive, track=track)
     # Positive delta: the mutation helped. Negative: it hurt. None: unknown parent id.
     delta = None if parent is None else round(_score(entry) - _score(parent), 6)
     result = {"evaluated": entry, "delta_vs_parent": delta, "best_id": archive.get("best_id"),
@@ -285,9 +309,9 @@ def _score_candidate(evaluator, archive: dict, path: Path) -> tuple[dict, str | 
     return evaluator.evaluate(str(path)), f"passed cascade stage 1 ({q} >= {gate}); fully evaluated"
 
 
-def cmd_status(workspace: Path, held_out: bool = False) -> None:
+def cmd_status(workspace: Path, held_out: bool = False, track: str = "") -> None:
     """Prints the best generation and a one-line history of every generation."""
-    archive = load_archive(workspace)
+    archive = load_archive(workspace, track=track)
     if not archive["generations"]:
         # No archive yet: still useful to see how the baseline scores.
         metrics = load_evaluator(workspace).evaluate(str(workspace / "initial_program.py"))
@@ -300,6 +324,8 @@ def cmd_status(workspace: Path, held_out: bool = False) -> None:
              for g in archive["generations"]]
     result: dict = {"total_generations": len(table), "best_candidate": best, "history": table,
                     "progress": _progress(workspace, archive)}
+    if track:
+        result["track"] = track
     stats = _directive_stats(archive)
     if stats:
         result["directive_stats"] = stats
@@ -319,6 +345,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Local AlphaEvolve runner")
     p.add_argument("action", choices=["init", "sample", "evaluate", "status"])
     p.add_argument("--workspace", default=".", help="path to the evolve workspace")
+    p.add_argument("--track", default="", help="optional track name for isolated archive/best/candidates")
     p.add_argument("--candidate", help="candidate .py file (evaluate)")
     p.add_argument("--parent-id", default="gen_000", help="parent generation id (evaluate)")
     p.add_argument("--rationale", default="", help="what the mutation changed and why (evaluate)")
@@ -330,15 +357,15 @@ def main() -> None:
 
     ws = Path(a.workspace).resolve()
     if a.action == "init":
-        cmd_init(ws)
+        cmd_init(ws, track=a.track)
     elif a.action == "sample":
-        cmd_sample(ws, a.k, a.seed)
+        cmd_sample(ws, a.k, a.seed, track=a.track)
     elif a.action == "evaluate":
         if not a.candidate:
             raise SystemExit("--candidate is required for evaluate")
-        cmd_evaluate(ws, Path(a.candidate), a.parent_id, a.rationale, a.directive)
+        cmd_evaluate(ws, Path(a.candidate), a.parent_id, a.rationale, a.directive, track=a.track)
     else:
-        cmd_status(ws, held_out=a.held_out)
+        cmd_status(ws, held_out=a.held_out, track=a.track)
 
 
 if __name__ == "__main__":

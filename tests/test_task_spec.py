@@ -22,18 +22,18 @@ def comps(spec):
 class ParseTests(unittest.TestCase):
     def test_full_korean_request(self):
         spec = task_spec.parse_prompt(
-            "data/audited/gold_benchmark.csv로 방향 정확도 0.65, 스피어만 0.35 복합점수로 높여줘. "
-            "암기금지, 미래 피처 누수 금지, sklearn/torch 금지, 코드 6500자 이내, 타임아웃 20초, "
-            "홀드아웃 20%, cognate_group 기준으로 분리, 시드 12345, language별 인사이트")
+            "data/records/metrics.csv로 방향 정확도 0.6, 스피어만 0.4 복합점수로 높여줘. "
+            "암기금지, 미래 피처 누수 금지, sklearn/torch 금지, 코드 4000자 이내, 타임아웃 20초, "
+            "홀드아웃 20%, group_id 기준으로 분리, 시드 12345, region별 인사이트")
         self.assertEqual(task_spec.validate_spec(spec), [])
-        self.assertEqual(spec["dataset_path"], "data/audited/gold_benchmark.csv")
-        self.assertEqual(comps(spec), {"directional_accuracy": 0.65, "spearman_rho": 0.35})
+        self.assertEqual(spec["dataset_path"], "data/records/metrics.csv")
+        self.assertEqual(comps(spec), {"directional_accuracy": 0.6, "spearman_rho": 0.4})
         self.assertEqual(spec["evaluation_strategy"], "COMPOSITE_MULTI_OBJECTIVE")
         g = spec["guards"]
-        self.assertEqual((g["max_code_chars"], g["timeout_seconds"], g["held_out_ratio"]), (6500, 20, 0.2))
-        self.assertEqual(g["group_split_key"], "cognate_group")
+        self.assertEqual((g["max_code_chars"], g["timeout_seconds"], g["held_out_ratio"]), (4000, 20, 0.2))
+        self.assertEqual(g["group_split_key"], "group_id")
         self.assertEqual(g["forbidden_imports"], ["sklearn", "torch"])
-        self.assertEqual(spec["vve_pipeline"]["slice_keys"], ["language"])
+        self.assertEqual(spec["vve_pipeline"]["slice_keys"], ["region"])
         self.assertEqual(len(spec["constraints"]), 2)
         self.assertNotIn("guards.max_code_chars", spec["auto_filled_defaults"])
 
@@ -869,6 +869,118 @@ class WatchTests(unittest.TestCase):
             subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", tmp],
                            check=True, capture_output=True)
             self.assertTrue((Path(tmp) / "evolve_watch.py").exists())
+
+
+class ParsimonyAndTrackTests(unittest.TestCase):
+    def _load_evaluator(self, ws: Path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(f"eval_{ws.name}", str(ws / "evaluator.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _scaffold(self, tmp: str) -> Path:
+        ws = Path(tmp)
+        subprocess.run([sys.executable, str(SCRIPTS / "scaffold_evolve.py"), "--target-dir", str(ws)],
+                       check=True, capture_output=True)
+        return ws
+
+    def test_baseline_reports_ast_metrics_and_keeps_score_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            ev = self._load_evaluator(ws)
+            m = ev.evaluate(str(ws / "initial_program.py"))
+            self.assertEqual(m["valid"], 1.0)
+            self.assertAlmostEqual(m["combined_score"], 0.986809, places=6)
+            self.assertGreater(m["math_ops"], 0)
+            self.assertGreaterEqual(m["branch_count"], 1)
+            self.assertNotIn("parsimony_penalty", m)
+
+    def test_max_branch_count_and_max_math_ops_reject_in_static_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            ev = self._load_evaluator(ws)
+            ev.MAX_BRANCH_COUNT = 0   # strictly branch-free rejects initial_program's `if`
+            m = ev.evaluate(str(ws / "initial_program.py"))
+            self.assertEqual(m["valid"], 0.0)
+            self.assertEqual(m["stage"], "static")
+            self.assertIn("conditional branches", m["error"])
+
+            ev.MAX_BRANCH_COUNT = None
+            ev.MAX_MATH_OPS = 2
+            m2 = ev.evaluate(str(ws / "initial_program.py"))
+            self.assertEqual(m2["valid"], 0.0)
+            self.assertEqual(m2["stage"], "static")
+            self.assertIn("AST ops", m2["error"])
+
+    def test_block_literal_tables_rejects_dict_and_long_constant_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            ev = self._load_evaluator(ws)
+            ev.BLOCK_LITERAL_TABLES = True
+            ev.CHECK_OUTSIDE_BLOCK = False
+
+            cand_dict = ws / "cand_dict.py"
+            cand_dict.write_text(
+                "# EVOLVE-BLOCK-START\ndef solve(items, capacity):\n"
+                "    lut = {1: 2, 3: 4}\n    return []\n# EVOLVE-BLOCK-END\n",
+                encoding="utf-8",
+            )
+            m_dict = ev.evaluate(str(cand_dict))
+            self.assertEqual(m_dict["valid"], 0.0)
+            self.assertEqual(m_dict["stage"], "static")
+            self.assertIn("literal dict table", m_dict["error"])
+
+            cand_list = ws / "cand_list.py"
+            cand_list.write_text(
+                "# EVOLVE-BLOCK-START\ndef solve(items, capacity):\n"
+                "    lut = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n    return []\n# EVOLVE-BLOCK-END\n",
+                encoding="utf-8",
+            )
+            m_list = ev.evaluate(str(cand_list))
+            self.assertEqual(m_list["valid"], 0.0)
+            self.assertEqual(m_list["stage"], "static")
+            self.assertIn("large constant table", m_list["error"])
+
+    def test_parsimony_gamma_subtracts_linear_mdl_penalty_and_emits_insight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            ev = self._load_evaluator(ws)
+            ev.FREE_MATH_OPS = 5
+            ev.PARSIMONY_GAMMA = 0.005
+            m = ev.evaluate(str(ws / "initial_program.py"))
+            self.assertEqual(m["valid"], 1.0)
+            expected_pen = round(0.005 * max(0, m["math_ops"] - 5), 6)
+            self.assertGreater(expected_pen, 0.0)
+            self.assertAlmostEqual(m["parsimony_penalty"], expected_pen, places=6)
+            self.assertAlmostEqual(m["combined_score"], round(m["optimality_ratio"] - expected_pen, 6), places=6)
+            self.assertTrue(any(i["label"] == "parsimony" for i in m["insights"]))
+
+    def test_evolve_local_named_track_is_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            runner = [sys.executable, str(ws / "evolve_local.py")]
+            subprocess.run(runner + ["init", "--workspace", str(ws)], check=True, capture_output=True)
+            subprocess.run(runner + ["init", "--workspace", str(ws), "--track", "ablation"],
+                           check=True, capture_output=True)
+            self.assertTrue((ws / "archive.json").exists())
+            self.assertTrue((ws / "archive_ablation.json").exists())
+            self.assertTrue((ws / "best_program_ablation.py").exists())
+            self.assertTrue((ws / "candidates_ablation" / "gen_000.py").exists())
+            st = subprocess.run(runner + ["status", "--workspace", str(ws), "--track", "ablation"],
+                                check=True, capture_output=True, text=True)
+            payload = json.loads(st.stdout)
+            self.assertEqual(payload["track"], "ablation")
+            self.assertEqual(payload["total_generations"], 1)
+
+    def test_evolve_local_rejects_unsafe_track_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._scaffold(tmp)
+            proc = subprocess.run(
+                [sys.executable, str(ws / "evolve_local.py"), "status", "--workspace", str(ws), "--track", "../oops"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
 
 
 def argparse_ns(**kwargs):

@@ -227,7 +227,7 @@ AlphaEvolve 구조는 **코드를 짜는 AI**와 **데이터를 채점하는 로
 
 ```bash
 python skills/alphaevolve/scripts/task_spec.py parse \
-  "data/gold.csv로 정확도+상관계수 65:35 복합점수, 암기금지, 순수파이썬, 홀드아웃 20%" -o task_spec.json
+  "data/train.csv로 정확도+F1 60:40 복합점수, 암기금지, 순수파이썬, 홀드아웃 20%" -o task_spec.json
 python skills/alphaevolve/scripts/task_spec.py validate task_spec.json
 python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_workspace --spec task_spec.json
 ```
@@ -245,9 +245,9 @@ python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_works
   금지 import, cascade)을, `config.yaml`에 예산을 적어 넣습니다. 지표 계산 코드 자체는 내 데이터에 맞게 직접(또는 에이전트가) 써야 합니다.
 
 알아듣는 표현 예: 지표(정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, 정밀도, 재현율, AUC, RMSE, MAE, 오류율),
-가중치(`정확도 0.65`, `65:35`, `7대3`, `가중치 0.6, 0.4`), `홀드아웃 20%`, `타임아웃 30초`, `코드 6500자 이내`, `시드 42`,
-`cognate_group 기준으로 분리`, `순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보`(`BLIND_MODE` 유지),
-`language별`(슬라이스 진단), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`, `15세대 동안 개선 없으면`/`patience 5`,
+가중치(`정확도 0.6`, `60:40`, `7대3`, `가중치 0.6, 0.4`), `홀드아웃 20%`, `타임아웃 30초`, `코드 4000자 이내`, `시드 42`,
+`group_id 기준으로 분리`, `순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보`(`BLIND_MODE` 유지),
+`region별`(슬라이스 진단), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`, `15세대 동안 개선 없으면`/`patience 5`,
 `cascade 끄기`/`cascade off`. 속도 표현(`빠르게`, `runtime`)은 점수에 넣지 않고 `runtime_ms`를 MAP-Elites 특성으로만 둡니다.
 시간 측정은 매번 흔들리기 때문입니다.
 
@@ -282,15 +282,17 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 - `validate(cases, out)`: 1단계 검증(Validation). 출력 형식이 맞는지만 봅니다. 문제마다 답이 하나씩 있는지, 각 답이 정수 인덱스 리스트인지, NaN·inf가 없는지. 답을 억지로 변환하지 않으므로 `1.7`이나 `True`가 조용히 `1`로 바뀌지 않고 오류로 보고됩니다.
 - `verify(cases, answers)`: 2단계 확인(Verification). 문제의 규칙(인덱스 범위·중복, 용량 초과)을 지키는지 봅니다.
 - `score(cases, answers)`: 3단계 평가(Evaluation). 두 단계를 통과한 답만 가치 / 최적값으로 채점합니다.
-- `case_slices(items, capacity)`와 `slice_report(...)`: 문제마다 라벨(여기서는 크기, 용량이 얼마나 빠듯한지)을 붙이고 라벨별 평균 품질을 보고합니다. `insights`는 `{"label", "text"}` 객체 리스트로, 가장 약한 슬라이스를 짚습니다. 예: `{"label": "weakest slice", "text": "size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal"}`. 다른 라벨: `verification`, `optimality gap`, `privacy`, `cascade`, `balanced`, `<stage> failure`. 라벨은 내 문제에 맞게(언어, 축 등) 바꾸세요. `BLIND_MODE`에서는 `SLICE_MIN_COUNT`보다 작은 슬라이스를 숨겨서 숫자 하나가 참여자 한 명을 가리키지 않게 합니다.
+- `case_slices(items, capacity)`와 `slice_report(...)`: 문제마다 라벨(여기서는 크기, 용량이 얼마나 빠듯한지)을 붙이고 라벨별 평균 품질을 보고합니다. `insights`는 `{"label", "text"}` 객체 리스트로, 가장 약한 슬라이스를 짚습니다. 예: `{"label": "weakest slice", "text": "size=small: quality 0.9729 vs 0.9868 overall, 10/13 optimal"}`. 다른 라벨: `verification`, `optimality gap`, `privacy`, `cascade`, `balanced`, `<stage> failure`. 라벨은 내 문제에 맞게(지역, 크기 구간 등) 바꾸세요. `BLIND_MODE`에서는 `SLICE_MIN_COUNT`보다 작은 슬라이스를 숨겨서 숫자 하나가 참여자 한 명을 가리키지 않게 합니다.
 - 부분 점수(`VERIFY_MODE = "partial"`, 기본값): 규칙을 어긴 답은 그 문제에서만 0점이고 나머지는 그대로 채점합니다. 거의 맞는 프로그램도 "얼마나 가까운지" 신호를 받습니다. 몇 개가 어떤 규칙을 어겼는지는 `verification_pass_fraction`과 insight 줄로 나옵니다. `"strict"`로 두면 하나만 어겨도 탈락입니다.
 - 보상 해킹(reward hacking) 방어 (각각 설정값, 기본은 모두 켜짐):
   - `_harness_violation(code)`: EVOLVE-BLOCK 바깥 코드가 `initial_program.py`와 같아야 합니다(`CHECK_OUTSIDE_BLOCK`, 줄바꿈·빈 줄 차이는 무시).
   - `_static_violation(code)`: 문법 트리(AST)를 읽어 `FORBIDDEN_IMPORTS`, 동적 import(`__import__`, `importlib`, `exec`, `eval`)를 막고, `BLOCK_INTROSPECTION`이 켜져 있으면 평가기나 파일에 손댈 수 있는 모듈·이름(`sys._getframe`, `os`, `open`, `getattr`, `__dict__` 등)도 막습니다.
   - `CHECK_DETERMINISM`: 한 번 실행 안의 반복끼리 답이 같아야 하고, 해시 시드를 바꾼 새 프로세스에서 한 번 더 돌려도 답이 같아야 합니다(`_run`이 각 실행을 맡음). 무작위를 쓰는 후보는 시드를 고정해야 합니다.
+  - 선택형 AST 간결성 / MDL 가드(기본 꺼짐이라 배낭 기준 점수는 그대로): `_ast_complexity(code)`가 EVOLVE-BLOCK 안의 `math_ops`와 `branch_count`를 세어 상한(`MAX_MATH_OPS`, `MAX_BRANCH_COUNT`)이나 리터럴 룩업 테이블(`BLOCK_LITERAL_TABLES`)을 막고, `FREE_MATH_OPS`를 넘는 연산에 선형 MDL 페널티(`PARSIMONY_GAMMA`)와 `parsimony` 인사이트를 부여할 수 있습니다.
 - `_fail(error, stage)`: 탈락한 후보의 지표입니다(`FAILURE_SCORE`, `valid` 0, 걸린 단계, 탈락 이유).
 
 **`evolve_local.py`** (명령)
+- 선택 인자 `--track <이름>`을 주면 같은 작업 폴더 안에서 `archive_<이름>.json`, `best_program_<이름>.py`, `candidates_<이름>/`을 분리해 독립 실험·절제 실험(ablation)을 돌릴 수 있습니다.
 - `init` (`cmd_init`): `initial_program.py`를 `gen_000`으로 채점하고 새 `archive.json`을 시작합니다.
 - `sample` (`cmd_sample`): 다음에 변형할 부모를 추천합니다. 최고 점수 후보들(exploit)과 크기가 다른 프로그램 최대 두 개(explore)를 함께 줘서 한 아이디어에 갇히지 않게 합니다. 부모마다 자식이 따를 `directive`(`DIRECTIVES`에서 뽑음, `config.yaml`과 같은 목록)가 붙습니다.
 - `evaluate` (`cmd_evaluate`): 새 후보를 `candidates/`에 복사해 채점하고, 부모와 변경 이유와 함께 기록하고, `delta_vs_parent`를 알려 줍니다(양수면 변경이 도움이 됨). 기준 프로그램보다 10배 넘게 빠른 유효한 자식에는 `flags`가 붙습니다(`_flags`, `FAST_FLAG_RATIO`). 점수를 믿기 전에 답을 캐시해 둔 건 아닌지 확인하세요. cascade가 켜져 있으면 자식을 먼저 1단계 부분집합으로 채점하고, 최고 점수의 `CASCADE_RATIO`(0.9)배 이상일 때만 전체 평가합니다(`_score_candidate`). 1단계에서 멈춘 자식은 최고 프로그램이 되지 않습니다. 결과마다 예산 대비 진행 상황 `progress`가 붙고, 예산을 다 썼거나 개선이 멈추면 `stop_suggested`가 붙습니다.
@@ -307,6 +309,20 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 - `_update_best(workspace, archive)`: 점수가 가장 높은, 유효하고 전체 평가를 받은 세대를 찾아 `best_program.py`로 복사합니다. 점수가 같으면 먼저 나온(보통 더 단순한) 프로그램이 이깁니다.
 
 변경 내역은 [CHANGELOG.md](CHANGELOG.md)를 보세요.
+
+## 인용 (Citation)
+
+학술 연구나 논문에서 이 플러그인을 사용하셨다면 아래와 같이 인용할 수 있습니다:
+
+```bibtex
+@misc{bakeyeon2026alphaevolveplugin,
+  author       = {bakeyeon},
+  title        = {{AlphaEvolve Plugin}: Evolutionary Algorithm Discovery and Code Optimization for Coding Agents},
+  year         = {2026},
+  howpublished = {\url{https://github.com/bakeyeon/alphaevolve-plugin}},
+  note         = {Version 1.8.0}
+}
+```
 
 ## 감사의 말
 

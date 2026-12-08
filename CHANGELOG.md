@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.8.0 (2026-12-08)
+
+Optional AST parsimony / MDL regularization for compact rule discovery, isolated multi-track Mode A
+archives, and academic citation metadata.
+- `evaluator.py`:
+  - Reports `math_ops` (AST arithmetic/comparison/call ops) and `branch_count` (`If`, `IfExp`, `Match`)
+    inside the `EVOLVE-BLOCK` on every valid candidate.
+  - Adds five optional parsimony / anti-memorisation knobs (all off by default so the 0/1 knapsack
+    baseline `0.986809` stays unchanged): `MAX_MATH_OPS`, `MAX_BRANCH_COUNT`, `BLOCK_LITERAL_TABLES`
+    (rejects embedded `dict`/`set` literals and large constant lookup lists/tuples), `FREE_MATH_OPS`,
+    and `PARSIMONY_GAMMA` (linear MDL penalty above `FREE_MATH_OPS`, paired with a `parsimony` insight).
+- `evolve_local.py`:
+  - Adds optional `--track <name>` to isolate `archive_<name>.json`, `best_program_<name>.py`, and
+    `candidates_<name>/` inside the same workspace for parallel experiments or ablations. Omitting
+    `--track` keeps the default `archive.json` / `best_program.py` / `candidates/` layout unchanged.
+- `README.md` / `README.ko.md` / `SKILL.md`:
+  - Documents the AST parsimony guards, `--track` archives, and adds a BibTeX `Citation` block.
+  - Generalises example prompts and comments to domain-neutral names.
+- Tests: 70 pass.
+
 ## 1.7.2 (2026-12-06)
 
 - `evaluator.py`: `_run()` now launches child processes with `-B` and `PYTHONDONTWRITEBYTECODE=1` so

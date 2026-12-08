@@ -87,6 +87,14 @@ CASCADE = True        # evolve_local.py uses evaluate_stage1 first; False always
 CASCADE_QUICK_N = 8   # random instances in stage 1 (plus the edge cases), out of N_INSTANCES
 CASCADE_RATIO = 0.9   # evolve_local.py: full evaluation only if the stage-1 score >= this x the best score.
                       # OpenEvolve (Mode B) uses its own absolute cascade_thresholds in config.yaml instead.
+# Optional AST parsimony / MDL guards for compact symbolic-rule and formula discovery (all off by
+# default, so the 0/1 knapsack baseline is unchanged). Turn them on when evolving closed-form rules
+# on small datasets where lookup tables or deep if/elif trees overfit.
+MAX_MATH_OPS = None           # hard cap on AST math/comparison/call ops in EVOLVE-BLOCK (None = off)
+MAX_BRANCH_COUNT = None       # hard cap on conditional branches (If, IfExp, Match); 0 = branch-free, None = off
+BLOCK_LITERAL_TABLES = False  # reject dict/set literals (>= 2 items) or constant lists/tuples (>= 12 literals)
+FREE_MATH_OPS = 25            # ops allowed before the linear MDL parsimony penalty starts
+PARSIMONY_GAMMA = 0.0         # per-op penalty subtracted from combined_score above FREE_MATH_OPS (0.0 = off)
 
 # What BLOCK_INTROSPECTION rejects. Edit the lists, not the check, when you adapt the evaluator.
 BANNED_MODULES = ["os", "sys", "inspect", "shutil", "subprocess", "ctypes", "gc", "importlib",
@@ -205,7 +213,7 @@ def reference_solve(items: list[tuple[int, int]], capacity: int) -> int:
 
 def case_slices(items: list[tuple[int, int]], capacity: int) -> dict[str, str]:
     """Labels that break the score down, one per dimension. Replace them for your problem:
-    language, axis, input size, data source... Each label must be computable from the case alone.
+    region, category, input size, data source... Each label must be computable from the case alone.
 
     size:     tiny (< 5 items), small (5-14), medium (15-29), large (30+)
     capacity: capacity as a share of the total weight; tight (< 25%), medium (25-50%), loose (>= 50%)
@@ -293,6 +301,72 @@ def _static_violation(code: str) -> str | None:
         if isinstance(node, ast.Attribute) and node.attr in attrs:
             return f"attribute '.{node.attr}' at line {node.lineno} is not allowed (introspection)"
     return None
+
+
+def _evolve_block_line_range(code: str) -> tuple[int, int]:
+    """1-based inclusive line range of the EVOLVE-BLOCK, or the full file when markers are absent."""
+    lines = code.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    starts = [i + 1 for i, line in enumerate(lines) if line.strip() == BLOCK_START]
+    ends = [i + 1 for i, line in enumerate(lines) if line.strip() == BLOCK_END]
+    if len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]:
+        return starts[0], ends[0]
+    return 1, len(lines)
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) or (
+        isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant)
+    )
+
+
+def _ast_complexity(code: str) -> tuple[int, int, str | None]:
+    """Counts AST math/comparison/call ops and conditional branches inside the EVOLVE-BLOCK,
+    and checks optional parsimony / lookup-table guards (MAX_MATH_OPS, MAX_BRANCH_COUNT,
+    BLOCK_LITERAL_TABLES)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return 0, 0, f"syntax error at line {exc.lineno}"
+    lo, hi = _evolve_block_line_range(code)
+    branch_types: tuple[type, ...] = (ast.If, ast.IfExp)
+    if hasattr(ast, "Match"):
+        branch_types = (*branch_types, ast.Match)
+    math_ops, branch_count = 0, 0
+    for node in ast.walk(tree):
+        lineno = getattr(node, "lineno", 0)
+        if not (lo <= lineno <= hi):
+            continue
+        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.Call)):
+            math_ops += 1
+        if isinstance(node, branch_types):
+            branch_count += 1
+        if BLOCK_LITERAL_TABLES:
+            if isinstance(node, ast.Dict) and len(node.keys) >= 2:
+                return math_ops, branch_count, (
+                    f"literal dict table ({len(node.keys)} entries) at line {lineno} is not allowed "
+                    f"(BLOCK_LITERAL_TABLES)"
+                )
+            if isinstance(node, ast.Set) and len(node.elts) >= 2:
+                return math_ops, branch_count, (
+                    f"literal set table ({len(node.elts)} items) at line {lineno} is not allowed "
+                    f"(BLOCK_LITERAL_TABLES)"
+                )
+            if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) >= 12 and all(
+                _is_constant_expr(el) for el in node.elts
+            ):
+                return math_ops, branch_count, (
+                    f"large constant table ({len(node.elts)} literals) at line {lineno} is not allowed "
+                    f"(BLOCK_LITERAL_TABLES)"
+                )
+    if MAX_BRANCH_COUNT is not None and branch_count > MAX_BRANCH_COUNT:
+        return math_ops, branch_count, (
+            f"too many conditional branches ({branch_count} > {MAX_BRANCH_COUNT}): keep rules compact"
+        )
+    if MAX_MATH_OPS is not None and math_ops > MAX_MATH_OPS:
+        return math_ops, branch_count, (
+            f"too many AST ops ({math_ops} > {MAX_MATH_OPS}): keep formulas compact"
+        )
+    return math_ops, branch_count, None
 
 
 def _type_name(x: Any) -> str:
@@ -469,6 +543,9 @@ def _evaluate_code(program_path: str, code: str, held_out: bool, quick: bool) ->
     violation = _harness_violation(code) or _static_violation(code)
     if violation:
         return _fail(violation, "static")
+    math_ops, branch_count, ast_err = _ast_complexity(code)
+    if ast_err:
+        return _fail(ast_err, "static")
 
     # The quick set is the first CASCADE_QUICK_N random instances of the same seed, plus the edge
     # cases: a subset of the full set, so the two stages never disagree about what a case is.
@@ -504,8 +581,12 @@ def _evaluate_code(program_path: str, code: str, held_out: bool, quick: bool) ->
     # runtime_ms and complexity are features for MAP-Elites (diversity), not part of the score.
     ratios, optimal = score(cases, answers, broken)
     quality = round(sum(ratios) / len(ratios), 6)
+    parsimony_penalty = (
+        round(PARSIMONY_GAMMA * max(0, math_ops - FREE_MATH_OPS), 6) if PARSIMONY_GAMMA > 0 else 0.0
+    )
+    combined = round(quality - parsimony_penalty, 6)
     metrics: dict[str, Any] = {
-        "combined_score": quality,
+        "combined_score": combined,
         "valid": 1.0,
         "split": "held_out" if held_out else "evolve",
         "cascade_stage": "quick" if quick else "full",
@@ -514,9 +595,19 @@ def _evaluate_code(program_path: str, code: str, held_out: bool, quick: bool) ->
         "verification_pass_fraction": round(1 - sum(broken) / len(cases), 4),
         "runtime_ms": round(out["solve_ms"], 3),
         "complexity": len(code),   # code length in characters, a rough size measure
+        "math_ops": math_ops,
+        "branch_count": branch_count,
     }
+    if parsimony_penalty > 0:
+        metrics["parsimony_penalty"] = parsimony_penalty
     if EMIT_INSIGHTS:
         slice_metrics, insights = slice_report(cases, ratios, optimal)
+        if parsimony_penalty > 0:
+            insights.insert(0, _insight(
+                "parsimony",
+                f"MDL penalty -{parsimony_penalty:.4f} ({math_ops} ops > {FREE_MATH_OPS} free ops); "
+                f"simplify the expression to recover score",
+            ))
         if any(broken):
             kinds: dict[str, int] = {}
             for p in problems:

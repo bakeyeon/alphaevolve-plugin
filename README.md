@@ -253,7 +253,7 @@ structured spec that the evaluator is built from:
 
 ```bash
 python skills/alphaevolve/scripts/task_spec.py parse \
-  "data/gold.csv: raise accuracy and Spearman 65:35, no memorisation, pure python, held-out 20%" -o task_spec.json
+  "data/train.csv: raise accuracy and F1 60:40, no memorisation, pure python, held-out 20%" -o task_spec.json
 python skills/alphaevolve/scripts/task_spec.py validate task_spec.json
 python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_workspace --spec task_spec.json
 ```
@@ -275,10 +275,10 @@ python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_works
   metric code itself is still written for your data, by you or the agent.
 
 Recognised words include metrics (정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, precision,
-recall, AUC, RMSE, MAE, error rate), weights (`정확도 0.65`, `65:35`, `7대3`, `가중치 0.6, 0.4`),
-`홀드아웃 20%`, `타임아웃 30초`, `코드 6500자 이내`, `시드 42`, `cognate_group 기준으로 분리`,
+recall, AUC, RMSE, MAE, error rate), weights (`정확도 0.6`, `60:40`, `7대3`, `가중치 0.6, 0.4`),
+`홀드아웃 20%`, `타임아웃 30초`, `코드 4000자 이내`, `시드 42`, `group_id 기준으로 분리`,
 `순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보` (keeps `BLIND_MODE` on),
-`language별` (slice insights), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`,
+`region별` (slice insights), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`,
 `15세대 동안 개선 없으면`/`patience 5`, `cascade 끄기`/`cascade off`. Speed words (`빠르게`, `runtime`) keep `runtime_ms` as a MAP-Elites feature
 instead of adding it to the score, because timings are noisy.
 
@@ -346,10 +346,16 @@ decides which one is best. The agent writes new programs; these scripts only jud
     can reach the evaluator or the file system (`sys._getframe`, `os`, `open`, `getattr`, `__dict__`...).
   - `CHECK_DETERMINISM`: repeats inside one run must agree, and a second run in a fresh process with
     another hash seed must give the same answers (`_run` does each run).
+  - Optional AST parsimony / MDL guards (all off by default so the knapsack baseline is unchanged):
+    `_ast_complexity(code)` counts `math_ops` and `branch_count` inside the EVOLVE-BLOCK, can cap them
+    (`MAX_MATH_OPS`, `MAX_BRANCH_COUNT`), block literal lookup tables (`BLOCK_LITERAL_TABLES`), or apply
+    a linear MDL penalty above `FREE_MATH_OPS` (`PARSIMONY_GAMMA`) with a `parsimony` insight line.
 - `_fail(error, stage)`: the metrics for a rejected candidate (`FAILURE_SCORE`, `valid` 0, the stage
   that rejected it, and the reason).
 
 **`evolve_local.py`** (commands)
+- Optional `--track <name>` isolates `archive_<name>.json`, `best_program_<name>.py`, and
+  `candidates_<name>/` in the same workspace for parallel experiments or ablations.
 - `init` (`cmd_init`): scores `initial_program.py` as `gen_000` and starts a new `archive.json`.
 - `sample` (`cmd_sample`): suggests parents to mutate next: the top scorers (exploit) plus up to two
   programs of different sizes (explore), so the search does not get stuck on one idea. Each comes with
@@ -381,6 +387,20 @@ decides which one is best. The agent writes new programs; these scripts only jud
   `best_program.py`. Ties go to the earlier, usually simpler, program.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## Citation
+
+If you use this plugin in academic work, you can cite it as:
+
+```bibtex
+@misc{bakeyeon2026alphaevolveplugin,
+  author       = {bakeyeon},
+  title        = {{AlphaEvolve Plugin}: Evolutionary Algorithm Discovery and Code Optimization for Coding Agents},
+  year         = {2026},
+  howpublished = {\url{https://github.com/bakeyeon/alphaevolve-plugin}},
+  note         = {Version 1.8.0}
+}
+```
 
 ## Acknowledgements
 

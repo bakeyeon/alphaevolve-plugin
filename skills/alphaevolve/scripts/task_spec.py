@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turns a plain-language task request into task_spec.json, and checks a spec.
 
-    python task_spec.py parse "data/gold.csv로 정확도+상관계수 높여줘, 암기금지, 홀드아웃 20%" -o task_spec.json
+    python task_spec.py parse "data/train.csv로 정확도+F1 높여줘, 암기금지, 홀드아웃 20%" -o task_spec.json
     python task_spec.py parse --prompt-file request.txt -o task_spec.json
     python task_spec.py validate task_spec.json
 
@@ -263,7 +263,7 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
              rf"(?P<u>초|분|sec(?:onds?)?|s\b|min(?:utes?)?)?"
              rf"|(?P<v2>{NUM})\s*(?P<u2>초|분)\s*(?:제한|타임\s*아웃|안에|이내)",
              seconds, DEFAULTS["timeout_seconds"])
-    # A bare "코드"/"code" label needs a unit ("코드 6500자"), so "코드 3개" is not read as a cap.
+    # A bare "코드"/"code" label needs a unit ("코드 4000자"), so "코드 3개" is not read as a cap.
     labelled("max_code_chars",
              r"(?:max[\s_-]*code[\s_-]*chars)\s*[:=]?\s*(\d[\d,]*)"
              r"|(?:코드\s*(?:길이|크기)?\s*(?:상한|제한)?|code\s*(?:length|size)?\s*(?:limit|cap)?)\s*[:=]?\s*"
@@ -371,7 +371,7 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
         notes.append("No metric found in the prompt. Define how evaluator.py scores one answer in [0, 1] "
                      "and rename task_score to that metric.")
 
-    # Weights not written next to each metric: try a list ("가중치 0.65, 0.35") or a ratio ("65:35", "7대3").
+    # Weights not written next to each metric: try a list ("가중치 0.6, 0.4") or a ratio ("60:40", "7대3").
     if len(components) > 1 and all(w is None for w in given):
         lst = t.find(rf"(?:가중치|weights?)\s*(?:[:=]|는|은)?\s*[\[(]?\s*({NUM}(?:\s*,\s*{NUM})+)")
         rat = None if lst else t.find(rf"(?<![\d.])({NUM}(?:\s*(?::|/|대)\s*{NUM})+)(?![\d.])")
@@ -514,7 +514,7 @@ def parse_prompt(prompt: str, task_name: str | None = None) -> dict[str, Any]:
         evidence["vve_pipeline.emit_slice_insights"] = t.said(ins_off or ins_on)
     else:
         auto.append("vve_pipeline.emit_slice_insights")
-    # Columns to break the score down by: "slice keys: language, axis" or "language별".
+    # Columns to break the score down by: "slice keys: region, tier" or "region별".
     sl = t.find(r"(?:slice[\s_-]*keys?|slices?\s*by|슬라이스\s*(?:키)?)\s*[:=]?\s*"
                 r"([A-Za-z_][A-Za-z0-9_]*(?:\s*[,/]\s*[A-Za-z_][A-Za-z0-9_]*)*)")
     keys = re.split(r"\s*[,/]\s*", sl.group(1)) if sl else []
