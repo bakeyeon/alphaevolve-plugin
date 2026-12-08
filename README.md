@@ -393,8 +393,8 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 If you use this plugin in academic work, you can cite it as:
 
 ```bibtex
-@misc{bakeyeon2026alphaevolveplugin,
-  author       = {bakeyeon},
+@misc{park2026alphaevolveplugin,
+  author       = {Park, Kai},
   title        = {{AlphaEvolve Plugin}: Evolutionary Algorithm Discovery and Code Optimization for Coding Agents},
   year         = {2026},
   howpublished = {\url{https://github.com/bakeyeon/alphaevolve-plugin}},

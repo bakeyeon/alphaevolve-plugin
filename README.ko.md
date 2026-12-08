@@ -315,8 +315,8 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 학술 연구나 논문에서 이 플러그인을 사용하셨다면 아래와 같이 인용할 수 있습니다:
 
 ```bibtex
-@misc{bakeyeon2026alphaevolveplugin,
-  author       = {bakeyeon},
+@misc{park2026alphaevolveplugin,
+  author       = {Park, Kai},
   title        = {{AlphaEvolve Plugin}: Evolutionary Algorithm Discovery and Code Optimization for Coding Agents},
   year         = {2026},
   howpublished = {\url{https://github.com/bakeyeon/alphaevolve-plugin}},
