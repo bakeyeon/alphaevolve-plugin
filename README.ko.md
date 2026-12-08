@@ -317,7 +317,7 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 ```bibtex
 @misc{park2026alphaevolveplugin,
   author       = {Park, Kai},
-  title        = {{AlphaEvolve Plugin}: Evolutionary Algorithm Discovery and Code Optimization for Coding Agents},
+  title        = {{alphaevolve-plugin}: A Lightweight, Local-First {AlphaEvolve}-Style Evolutionary Coding Plugin for Coding Agents},
   year         = {2026},
   howpublished = {\url{https://github.com/bakeyeon/alphaevolve-plugin}},
   note         = {Version 1.8.0}
