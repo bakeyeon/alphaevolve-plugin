@@ -274,13 +274,14 @@ python skills/alphaevolve/scripts/scaffold_evolve.py --target-dir ./evolve_works
   cap, `BLIND_MODE`, failure score, forbidden imports, cascade) and the budget into `config.yaml`. The
   metric code itself is still written for your data, by you or the agent.
 
-Recognised words include metrics (정확도/accuracy, 방향 정확도, 스피어만/상관계수, 피어슨, F1, precision,
-recall, AUC, RMSE, MAE, error rate), weights (`정확도 0.6`, `60:40`, `7대3`, `가중치 0.6, 0.4`),
-`홀드아웃 20%`, `타임아웃 30초`, `코드 4000자 이내`, `시드 42`, `group_id 기준으로 분리`,
-`순수파이썬`, `sklearn·torch 금지`, `암기금지`, `미래 누수 금지`, `IRB`/`개인정보` (keeps `BLIND_MODE` on),
-`region별` (slice insights), `100세대`/`30 generations`, `병렬 8`/`concurrency 2`,
-`15세대 동안 개선 없으면`/`patience 5`, `cascade 끄기`/`cascade off`. Speed words (`빠르게`, `runtime`) keep `runtime_ms` as a MAP-Elites feature
-instead of adding it to the score, because timings are noisy.
+Recognised English phrases include metrics (`accuracy`, `directional accuracy`, `Spearman`, `Pearson`,
+`F1`, `precision`, `recall`, `AUC`, `RMSE`, `MAE`, `error rate`), weights (`accuracy 0.6`, `60:40`,
+`weights 0.6, 0.4`), `held-out 20%`, `timeout 30s`, `max 4000 chars`, `seed 42`, `group by group_id`,
+`pure python`, `no sklearn/torch`, `no memorisation`, `no future leakage`, `IRB`/`GDPR` (keeps
+`BLIND_MODE` on), `slice keys: region` (slice insights), `30 generations`, `concurrency 2`,
+`patience 5`, and `cascade off`. Speed phrases (`faster`, `runtime`) keep `runtime_ms` as a
+MAP-Elites feature instead of adding it to the score, because timings are noisy. (Korean equivalents
+are also supported; see [README.ko.md](README.ko.md).)
 
 ## Layout
 ```
