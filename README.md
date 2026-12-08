@@ -402,9 +402,11 @@ If you use this plugin in academic work, you can cite it as:
 }
 ```
 
+Please also cite the original AlphaEvolve paper ([Novikov et al., 2025](https://arxiv.org/abs/2506.13131)) when referencing the underlying evolutionary coding paradigm.
+
 ## Acknowledgements
 
-- Inspired by the evolutionary coding agent architecture described in **Google DeepMind's [AlphaEvolve](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/)** research ([`alphaevolve_results`](https://github.com/google-deepmind/alphaevolve_results)).
+- Inspired by the evolutionary coding agent architecture introduced in **Google DeepMind's AlphaEvolve** paper (*[AlphaEvolve: A coding agent for scientific and algorithmic discovery](https://arxiv.org/abs/2506.13131)*, Novikov et al., 2025; [blog post](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/), [`alphaevolve_results`](https://github.com/google-deepmind/alphaevolve_results)).
 - Workspace templates (`# EVOLVE-BLOCK`, `evaluator.py`, `config.yaml`) are designed to interoperate with **[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve)** by Algorithmic SuperIntelligence Labs.
 - Built for use with **[Google Antigravity](https://antigravity.google)** and **[Claude Code](https://code.claude.com/docs/en/overview)**.
 

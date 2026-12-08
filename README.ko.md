@@ -324,9 +324,11 @@ Mode A에서는 스크립트 세 개가 일을 나눕니다. `scaffold_evolve.py
 }
 ```
 
+진화형 코딩 에이전트 패러다임 자체를 언급하실 때는 원조 AlphaEvolve 논문([Novikov et al., 2025](https://arxiv.org/abs/2506.13131))도 함께 인용해 주세요.
+
 ## 감사의 말
 
-- **Google DeepMind의 [AlphaEvolve](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/)** 연구([`alphaevolve_results`](https://github.com/google-deepmind/alphaevolve_results))에서 소개한 진화형 코딩 에이전트 구조에서 영감을 받았습니다.
+- **Google DeepMind의 AlphaEvolve** 논문(*[AlphaEvolve: A coding agent for scientific and algorithmic discovery](https://arxiv.org/abs/2506.13131)*, Novikov et al., 2025; [블로그](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/), [`alphaevolve_results`](https://github.com/google-deepmind/alphaevolve_results))에서 소개한 진화형 코딩 에이전트 구조에서 영감을 받았습니다.
 - 작업 폴더 템플릿(`# EVOLVE-BLOCK`, `evaluator.py`, `config.yaml`)은 Algorithmic SuperIntelligence Labs의 **[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve)**와 함께 쓸 수 있도록 설계했습니다.
 - **[Google Antigravity](https://antigravity.google)**와 **[Claude Code](https://code.claude.com/docs/en/overview)**에서 쓰도록 만들었습니다.
 
