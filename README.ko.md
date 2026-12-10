@@ -1,5 +1,8 @@
 # AlphaEvolve Plugin
 
+[![Architecture diagram of bakeyeon/alphaevolve-plugin](https://gitdiagram.com/bakeyeon/alphaevolve-plugin/diagram.png)](https://gitdiagram.com/bakeyeon/alphaevolve-plugin?utm_source=readme&utm_medium=picture)
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/bakeyeon/alphaevolve-plugin?utm_source=readme&utm_medium=badge)
+
 [English](README.md) | **한국어**
 
 Google DeepMind의 **AlphaEvolve**와 오픈소스 **OpenEvolve** 구조를 따라 만든 진화형 알고리즘 탐색·코드 최적화 플러그인입니다.
