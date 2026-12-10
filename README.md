@@ -1,5 +1,7 @@
 # AlphaEvolve Plugin
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/bakeyeon/alphaevolve-plugin?utm_source=readme&utm_medium=badge)
+
 **English** | [한국어](README.ko.md)
 
 An evolutionary algorithm discovery and code optimization plugin modeled on Google DeepMind's **AlphaEvolve** and the open-source **OpenEvolve**.
