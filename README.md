@@ -1,5 +1,6 @@
 # AlphaEvolve Plugin
 
+[![Architecture diagram of bakeyeon/alphaevolve-plugin](https://gitdiagram.com/bakeyeon/alphaevolve-plugin/diagram.png)](https://gitdiagram.com/bakeyeon/alphaevolve-plugin?utm_source=readme&utm_medium=picture)
 [![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/bakeyeon/alphaevolve-plugin?utm_source=readme&utm_medium=badge)
 
 **English** | [한국어](README.ko.md)
